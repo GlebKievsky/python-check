@@ -28,7 +28,7 @@ JOURNAL = None   # журнал времени (check_журнал.txt): None - 
 import ast, builtins, contextlib, copy, difflib, importlib, importlib.machinery, importlib.util, io, json, keyword, os
 import re, shutil, subprocess, sys, tempfile, textwrap, time, traceback, types
 
-VERSION = "19.12.2026-2"
+VERSION = "19.12.2026-3"
 SELF_NAMES = {"check.py", "check_pl3.py", "check_pl4.py"}
 TEMPLATE_FILES = {"veranstaltungsverwaltung.py", "studierendenverwaltung.py", "hausverwaltung.py", "mastermind.py",
                   "bruchrechner.py", "events_lib.py", "students_lib.py", "rent_lib.py"}
@@ -696,15 +696,20 @@ def print_rest(rest, errors):
         say(f"... и ещё {len(rest) - 12} - покажу, когда исправишь эти.", "    ", "dim")
 
 
-def show_results(selected=None):
+def show_results(selected=None, clock=None):
     found = merge(FOUND)
     found.sort(key=sort_key)
     errors = sum(1 for f in found if f["sign"] == "✗")
     warnings = len(found) - errors
     print_overview(found, selected)
-    if len(found) > 1:
+    finish = clock is not None and clock["phase"] != "tasks"
+    if finish:                  # самостоятельная, 15-я минута прошла: вместо «ГЛАВНОЕ» - шаги финиша
+        print_finish(clock, found, selected)
+    elif len(found) > 1:
         print_rest(found[1:], errors)
-    if found:
+    if finish:
+        pass
+    elif found:
         print_main(found[0], errors)
     else:
         print()
@@ -718,8 +723,10 @@ def show_results(selected=None):
         say(f"(Часть проверок не сработала на этом файле ({len(BROKEN)}) - это ошибка самой проверки, не твоя. "
             "Остальное проверено.)", " ", "dim")
     print()
-    if selected is not None:
+    if selected is not None and not finish:
         say(f"Проверена только ячейка {cell_name(selected)}. Все ячейки сразу - F5 и просто Enter.", " ", "dim")
+    if clock is not None and not finish:
+        print_clock(clock, selected)
     total = (paint(f"✗ {errors} {plural(errors, 'ошибка', 'ошибки', 'ошибок')}", "err" if errors else "ok") + ", " +
              paint(f"! {warnings} {plural(warnings, 'совет', 'совета', 'советов')}", "warn" if warnings else "dim"))
     print(paint("Итог:", "bold") + " " + total + (f" (ячейка {cell_name(selected)})" if selected is not None else ""))
@@ -1889,10 +1896,14 @@ def name_fix(unit, ctx, fn, node, others):
         if containers:
             return ([f"Проверяешь, есть ли значение среди допустимых. Наборы пришли в функцию параметрами: "
                      f"{' или '.join(containers)} - возьми тот, где лежат допустимые значения."], None, None)
-    # 4) item, а пришёл список items: один элемент из набора - нужен цикл (СР2-2: if item in prices без for)
+    # 4) item, а пришёл список items: один элемент из набора - нужен цикл (СР2-2: if item in prices без for).
+    #    Если строка уже внутри цикла по items - второй for не нужен (СР2-3: for number in rooms + room["places"])
     plural = next((p for p in (name + "s", name + "es") if p in params), None)
     if plural and not any(isinstance(n, (ast.For, ast.comprehension)) and isinstance(n.target, ast.Name) and
                           n.target.id == name for n in ast.walk(fn)):
+        loop = enclosing_loop(unit, node, plural)
+        if loop is not None:
+            return loop_element_fix(unit, fn, loop, plural, name, node)
         stmt = stmt_of(unit, node)
         pad = " " * stmt.col_offset
         head = source_line(unit.file, stmt.lineno).strip()
@@ -3016,9 +3027,18 @@ def check_key_as_record(unit):
     """for number in courses: ... number["days"] - number это номер (ключ), а поле есть только у записи
     courses[number]. Ловится и без опечатки (после подсказки к numner["days"] из СР2-2)."""
     for loop in ast.walk(unit.tree):
-        if not (isinstance(loop, ast.For) and isinstance(loop.target, ast.Name)):
+        if not isinstance(loop, ast.For):
             continue
-        var, source = loop.target.id, loop_source(loop.iter)
+        given = None                # for number, student in students.items(): запись уже в student
+        if isinstance(loop.target, ast.Name):
+            var, source = loop.target.id, loop_source(loop.iter)
+        elif isinstance(loop.target, ast.Tuple) and len(loop.target.elts) == 2 and \
+                all(isinstance(e, ast.Name) for e in loop.target.elts) and isinstance(loop.iter, ast.Call) and \
+                isinstance(loop.iter.func, ast.Attribute) and loop.iter.func.attr == "items" and \
+                isinstance(loop.iter.func.value, ast.Name) and not loop.iter.args:
+            var, given, source = loop.target.elts[0].id, loop.target.elts[1].id, loop.iter.func.value.id
+        else:
+            continue
         scope = inside(loop, unit.parent, (ast.FunctionDef, ast.AsyncFunctionDef)) or unit.tree
         if not source or not record_dict(unit, scope, source, var):
             continue
@@ -3027,15 +3047,126 @@ def check_key_as_record(unit):
                     isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)):
                 continue
             line = source_line(unit.file, n.lineno)
-            rec = record_var(loop, source, var)
+            rec = given or record_var(loop, source, var)
             fixed = re.sub(r"(?<![\w.\]])" + re.escape(var) + r"(?=\[[\"'])", rec or f"{source}[{var}]", line)
             where = (f"Запись этого номера уже лежит в {rec} - поле бери у неё:" if rec else
                      f"Запись этого номера - {source}[{var}], поле берут у неё:")
+            head = f"for {var}, {given} in {source}.items()" if given else f"for {var} in {source}"
             add(2, "✗", unit.file, n.lineno, f"{var}[\"{n.slice.value}\"]: {var} - это номер записи, а не сама запись",
-                [f"В цикле for {var} in {source} в переменной {var} - номер (ключ словаря {source}), например "
+                [f"В цикле {head} в переменной {var} - номер (ключ словаря {source}), например "
                  f"{int_keyed(unit).get(source, [101])[0]}. У номера нет полей. " + where],
                 "Python упадёт: TypeError ... is not subscriptable.", kind="keyrec", key=f"keyrec:{var}:{n.lineno}",
                 node=n.value, before=line.strip(), after=fixed.strip())
+
+
+def assigned_from(unit, name, kinds, calls=()):
+    """name где-то в файле получает значение такого вида: name = {...} (kinds=(ast.Dict, ...)) или name = dict(...)."""
+    for n in ast.walk(unit.tree):
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in n.targets) and (
+                isinstance(n.value, kinds) or (isinstance(n.value, ast.Call) and call_name(n.value) in calls)):
+            return True
+    return False
+
+
+def list_valued(unit, name):
+    """name - список: name = [...] или name.append(...) где-то в файле."""
+    return assigned_from(unit, name, (ast.List, ast.ListComp), ("list",)) or any(
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("append", "insert") and
+        isinstance(n.func.value, ast.Name) and n.func.value.id == name for n in ast.walk(unit.tree))
+
+
+def is_dict_name(unit, scope, name):
+    """name в scope - словарь: сам получает {...} / dict(...), или это параметр, а в вызовах на его место передают
+    словарь, или record_dict видит в нём «номер -> запись». Если где-то это же имя - список, то не словарь."""
+    if list_valued(unit, name):
+        return False
+    if assigned_from(unit, name, (ast.Dict, ast.DictComp), ("dict",)) or record_dict(unit, scope, name):
+        return True
+    fn = scope if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)) else None
+    if fn is not None and name in params_of(fn):
+        index = params_of(fn).index(name)
+        for c in ast.walk(unit.tree):
+            if isinstance(c, ast.Call) and call_name(c) == fn.name and index < len(c.args):
+                a = c.args[index]
+                if isinstance(a, (ast.Dict, ast.DictComp)) or (
+                        isinstance(a, ast.Name) and not list_valued(unit, a.id) and
+                        assigned_from(unit, a.id, (ast.Dict, ast.DictComp), ("dict",))):
+                    return True
+    return False
+
+
+def key_word(unit, scope, name):
+    """Как назвать ключ словаря name: «номер», если ключи - числа (101, 102), иначе «ключ»."""
+    return "номер" if name in int_keyed(unit) or record_dict(unit, scope, name) else "ключ"
+
+
+def enclosing_loop(unit, node, base):
+    """Цикл for ... in base (sorted(base), base.keys()), внутри которого стоит node; иначе None."""
+    cur = unit.parent.get(node)
+    while cur is not None:
+        if isinstance(cur, ast.For) and loop_source(cur.iter) == base:
+            return cur
+        cur = unit.parent.get(cur)
+    return None
+
+
+def items_header(unit, loop, base, key, rec):
+    """Строка for key in base: -> for key, rec in base.items(): (было, стало) или None, если не вышло."""
+    head = source_line(unit.file, loop.lineno)
+    fixed = re.sub(r"\bfor\s+" + re.escape(key) + r"\s+in\s+" + re.escape(base) + r"\s*:",
+                   lambda m: f"for {key}, {rec} in {base}.items():", head, count=1)
+    return (head.strip(), fixed.strip()) if fixed != head else None
+
+
+def loop_element_fix(unit, fn, loop, plural, name, node):
+    """name не задан, а строка уже внутри цикла по plural: второй for не нужен. Словарь - номер и запись вместе даёт
+    plural.items() (поменять строку for); список - элемент уже лежит в переменной цикла."""
+    if not isinstance(loop.target, ast.Name):
+        return [f"Ты уже в цикле по {plural} (строка {loop.lineno}), но {name} в нём не задан. Возьми значение из "
+                f"переменных этого цикла."], None, None
+    key = loop.target.id
+    if is_dict_name(unit, fn, plural):
+        word = key_word(unit, fn, plural)
+        pair = items_header(unit, loop, plural, key, name)
+        lines = [f"Ты уже в цикле по {plural} (строка {loop.lineno}). В {key} - {word}, а запись {name} цикл сам не "
+                 f"даёт. {word.capitalize()} и запись вместе даёт {plural}.items()" +
+                 (f" - поменяй строку {loop.lineno}:" if pair else ".")]
+        return (lines,) + (pair or (None, None))
+    if list_valued(unit, plural):
+        text = source_line(unit.file, node.lineno)
+        return ([f"Ты уже в цикле по {plural} (строка {loop.lineno}): каждый элемент лежит в {key}. Бери его:"],
+                text.strip(), replace_name(text, name, key).strip())
+    return [f"Ты уже в цикле по {plural} (строка {loop.lineno}): в нём есть только {key}, а {name} он сам не даёт."], \
+        None, None
+
+
+def check_dict_unpack(unit):
+    """for number, room in rooms: - цикл по словарю даёт только ключ (номер): на два имени его не разложить
+    (СР2-3: TypeError: cannot unpack non-iterable int object). Номер и запись вместе даёт rooms.items()."""
+    for loop in ast.walk(unit.tree):
+        if not (isinstance(loop, ast.For) and isinstance(loop.target, ast.Tuple) and len(loop.target.elts) == 2 and
+                all(isinstance(e, ast.Name) for e in loop.target.elts) and isinstance(loop.iter, ast.Name)):
+            continue
+        base = loop.iter.id
+        scope = inside(loop, unit.parent, (ast.FunctionDef, ast.AsyncFunctionDef)) or unit.tree
+        if not is_dict_name(unit, scope, base):
+            continue
+        key, rec = (e.id for e in loop.target.elts)
+        line = source_line(unit.file, loop.lineno)
+        fixed = re.sub(r"(\bin\s+)" + re.escape(base) + r"(\s*):", lambda m: f"{m.group(1)}{base}.items(){m.group(2)}:",
+                       line, count=1)
+        if fixed == line:
+            continue
+        word = key_word(unit, scope, base)
+        keys = int_keyed(unit).get(base)
+        shown = f" ({', '.join(map(str, keys))}, ...)" if keys else ""
+        why = ("Python упадёт: TypeError: cannot unpack non-iterable int object." if word == "номер" else
+               "Ключ один - на два имени его не разложить: Python упадёт (или разрежет сам ключ по буквам).")
+        add(2, "✗", unit.file, loop.lineno, f"for {key}, {rec} in {base}: цикл по словарю даёт только {word}",
+            [f"Цикл по словарю {base} даёт по одному {'номеру' if word == 'номер' else 'ключу'}{shown}, запись он сам "
+             f"не даёт. {word.capitalize()} и запись вместе даёт {base}.items():"],
+            why, kind="dictunpack", key=f"dictunpack:{loop.lineno}", node=loop.iter, before=line.strip(),
+            after=fixed.strip())
 
 
 # ============================================================== проверки: разное
@@ -5021,6 +5152,11 @@ def hint_for(etype, emsg, default=None, unit=None, line=None):
         return "здесь список, а не словарь: сначала номер элемента ([0] - первый), потом [ключ]"
     if etype == "AttributeError" and "'dict' object has no attribute 'json'" in emsg:
         return ".json() уже был: в этой переменной словарь, второй раз .json() не нужен"
+    if (etype == "TypeError" and "cannot unpack non-iterable" in emsg) or (
+            etype == "ValueError" and "values to unpack" in emsg and unit is not None and line and
+            re.match(r"\s*for\s+\w+\s*,\s*\w+\s+in\s", source_line(unit.file, line) or "")):
+        return ("в for два имени, а каждый элемент - одно значение. Цикл по словарю даёт только ключ (номер); ключ и "
+                "запись вместе даёт словарь.items(): for number, room in rooms.items()")
     if etype == "NameError" and "'requests'" in emsg:
         return "в этой ячейке нет import requests - каждая ячейка работает сама по себе"
     if etype in NET_ERRORS and etype != "JSONDecodeError" and inside_try(unit, line):
@@ -5303,6 +5439,7 @@ def fresh_namespace(unit, sandbox, mutant=None):
 
 PROFILE = [None]                # профиль лабы (примеры из задания), если файл - лаба 11-15 или РНО2
 CRASH_AT = {}                   # тест -> строка в нём, где упало (для подсказки «тест ждёт None»)
+CELL_CRASH = {}                 # ячейка -> (ошибка, строка): ячейка падает сама по себе (для «ФИНИШ» самостоятельной)
 
 
 def none_case(unit, test_line):
@@ -5877,6 +6014,7 @@ def check_cell_alone(unit, sandbox):
         etype, emsg, line, func, fname = r["error"]
         if given and etype in ("ValueError", "IndexError", "KeyError"):
             return                              # мой ответ мог не подойти по формату (дата, «a; b; c») - не её ошибка
+        CELL_CRASH[unit.cell] = (etype, line)
         file = fname if fname and fname != unit.file and fname + "" in SOURCES else unit.file
         shown = ", ".join(given[:6]) + (" ..." if len(given) > 6 else "")
         same = [f for f in FOUND if f["line"] == line and f["file"] == file and f["level"] <= 3]
@@ -5938,6 +6076,9 @@ def diff_hint(want, got):
         return "числа те же, но записаны иначе - формат как в примере (например, f\"{x:.2f}\" - два знака после точки)."
     if any(ch.isascii() and ch.isalpha() for ch in got) and not any(ch.isascii() and ch.isalpha() for ch in want):
         return "в твоём тексте есть латинские буквы - перепечатай слово на русской раскладке."
+    if nums_w and nums_g and line_shape(want) == line_shape(got):
+        pair = next(((w, g) for w, g in zip(nums_w, nums_g) if w != g), (nums_w[0], nums_g[0]))
+        return f"текст тот же, а число другое: у тебя {pair[1]}, в примере {pair[0]} - проверь, как считается это число."
     return "сравни эту строку с примером буква в букву."
 
 
@@ -5995,6 +6136,15 @@ def compare_example(unit, sandbox, task, run, number):
         return False
     w = want[i] if i < len(want) else "(строки нет)"
     g = got[i] if i < len(got) else "(строки нет)"
+    printed = r.get("out_lines") or []
+    shape = shift_shape(want, got, i)
+    if shape:          # строка лишняя (напечатана раньше времени) или пропущена - дальше вывод снова как в примере
+        shifted = shift_finding(unit, task, want, got, i, printed, shape)
+        if shifted:
+            line_no, head, fix = shifted
+            add(3, "✗", unit.file, line_no, f"{title}{with_in}: {head}", fix,
+                "Лектор сверяет вывод с примером буква в букву.", kind="example", key=f"example:{unit.cell}:{number}")
+            return False
     if i >= len(got):
         hint = "у тебя на этом вывод кончился - программа печатает меньше, чем в примере."
     elif i >= len(want):
@@ -6003,7 +6153,6 @@ def compare_example(unit, sandbox, task, run, number):
         hint = diff_hint(w, g)
         hint = hint[:1].upper() + hint[1:] if hint else hint
     caret = first_diff(list(w), list(g)) if i < len(want) and i < len(got) else 0
-    printed = r.get("out_lines") or []
     line_no = printed[i] if i < len(printed) and printed[i] else find_print_line(unit, w if i < len(want) else g)
     fix = [hint, f"    ожидалось: {w}", f"    у тебя:    {g}", "    " + " " * (12 + caret) + "^"]
     designed = none_by_design(unit, line_no) if line_no and i < len(want) and i < len(got) and \
@@ -6039,6 +6188,14 @@ def compare_example(unit, sandbox, task, run, number):
                        "через append, а старый не трогает.")
         elif args and all(isinstance(a, ast.Constant) for a in args):
             fix.append(f"Эту строку печатает строка {line_no}: текст в ней не такой, как в примере - исправь его.")
+        elif i < len(want) and line_shape(w) == line_shape(g) and len(
+                {n.id for a in args for n in ast.walk(a) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+                - set(unit.funcs) - {"round", "len", "int", "float", "str", "sum", "max", "min"}) == 1:
+            name = next(iter({n.id for a in args for n in ast.walk(a) if isinstance(n, ast.Name) and
+                              isinstance(n.ctx, ast.Load)} - set(unit.funcs) -
+                             {"round", "len", "int", "float", "str", "sum", "max", "min"}))
+            fix.append(f"Эту строку печатает строка {line_no}, число в ней - {name}. Проверь, где и когда меняется "
+                       f"{name}.")
         elif where_fn and where_fn in unit.funcs:
             fix.append(f"Эту строку печатает строка {line_no} в функции {where_fn}. Проверь, что и при каком условии "
                        "она печатает.")
@@ -6053,6 +6210,138 @@ def compare_example(unit, sandbox, task, run, number):
     f = add(3, "✗", unit.file, line_no, f"{title}{with_in}: строка {i + 1} вывода не как в примере", fix,
             "Лектор сверяет вывод с примером буква в букву.", kind="example", key=f"example:{unit.cell}:{number}")
     return False
+
+
+def alike(a, b):
+    """Строки вывода совпадают или почти (без чисел): «Свободных мест нет» ~ «Свободных комнат нет». Строки с числами -
+    только точно: «102: свободно 2» и «103: свободно 1» похожи, но это разные строки."""
+    if a == b:
+        return True
+    if re.search(r"\d", a + b):
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.75
+
+
+def line_shape(text):
+    """Строка вывода без чисел: «Студентов: 3» и «Студентов: 2» - одна и та же строка с разными числами."""
+    return re.sub(r"-?\d+(?:\.\d+)?", "#", text)
+
+
+def shift_shape(want, got, i):
+    """Вывод разошёлся в строке i, но дальше снова как в примере: "extra" - у тебя лишняя строка i (следующие 1-2
+    совпадают с примером со сдвигом), "missing" - в примере здесь строка, которой у тебя нет; иначе None.
+    Если строки i - одна строка с разными числами («Студентов: 3» и «Студентов: 2»), это скорее не то число, а не
+    сдвиг: тогда сдвиг засчитывается, только если совпали две строки подряд."""
+    same = i < len(got) and i < len(want) and line_shape(got[i]) == line_shape(want[i])
+    need = 2 if same else 1
+    k = min(2, len(want) - i, len(got) - i - 1)
+    if i < len(got) and k >= need and all(alike(got[i + 1 + j], want[i + j]) for j in range(k)):
+        return "extra"
+    k = min(2, len(got) - i, len(want) - i - 1)
+    if i < len(want) and k >= need and all(alike(got[i + j], want[i + 1 + j]) for j in range(k)):
+        return "missing"
+    return None
+
+
+def stmt_at(unit, line_no):
+    """Самый внутренний оператор, который начинается в строке line_no (print(...) - а не if над ним)."""
+    found = [n for n in ast.walk(unit.tree) if isinstance(n, ast.stmt) and getattr(n, "lineno", 0) == line_no]
+    return max(found, key=lambda n: n.col_offset) if found else None
+
+
+def loop_block(unit, stmt):
+    """Цикл, внутри которого стоит stmt (в той же функции), и оператор тела цикла, в котором stmt лежит: (цикл,
+    блок) или (None, None)."""
+    cur, child = unit.parent.get(stmt), stmt
+    while cur is not None and not isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+        if isinstance(cur, (ast.For, ast.While)) and child in cur.body:
+            return cur, child
+        cur, child = unit.parent.get(cur), cur
+    return None, None
+
+
+def zero_if(fn):
+    """if found == 0: (или if not found:) без else прямо в теле функции после цикла: (if, имя счётчика) или None."""
+    seen_loop = False
+    for st in fn.body:
+        if isinstance(st, (ast.For, ast.While)):
+            seen_loop = True
+        if not (seen_loop and isinstance(st, ast.If) and not st.orelse):
+            continue
+        t = st.test
+        if isinstance(t, ast.Compare) and isinstance(t.left, ast.Name) and len(t.ops) == 1 and \
+                isinstance(t.ops[0], ast.Eq) and isinstance(t.comparators[0], ast.Constant) and t.comparators[0].value == 0:
+            return st, t.left.id
+        if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not) and isinstance(t.operand, ast.Name):
+            return st, t.operand.id
+    return None
+
+
+def shift_finding(unit, task, want, got, i, printed, shape):
+    """Подсказка к лишней или пропущенной строке вывода: (строка программы, заголовок, шаги) или None."""
+    if shape == "extra":
+        g = got[i]
+        line_no = printed[i] if i < len(printed) else 0
+        stmt = stmt_at(unit, line_no) if line_no else None
+        good = printed[i + 1] if i + 1 < len(printed) else 0
+        fix = [f"Строка «{g}» здесь лишняя: в примере на этом месте «{want[i]}», а у тебя она только следующая.",
+               f"    ожидалось: {want[i]}", f"    у тебя:    {g}"]
+        if stmt is None:
+            return None
+        loop, block = loop_block(unit, stmt)
+        if line_no == good:
+            cond = unit.parent.get(stmt)
+            while cond is not None and not isinstance(cond, (ast.If, ast.For, ast.While, ast.FunctionDef, ast.Module)):
+                cond = unit.parent.get(cond)
+            if isinstance(cond, ast.If) and segment(unit, cond.test):
+                fix.append(f"Её печатает та же строка {line_no}, что и нужные строки. Значит, условие в строке "
+                           f"{cond.lineno} ({segment(unit, cond.test)}) пропускает лишнее: для «{g}» оно должно быть "
+                           "неверным.")
+            else:
+                fix.append(f"Её печатает та же строка {line_no}, что и нужные строки, - проверь условие перед ней: кого "
+                           "печатать, а кого нет.")
+        elif loop is not None:
+            end = getattr(block, "end_lineno", block.lineno) or block.lineno
+            inner = good and block.lineno <= good <= end
+            fix.append(f"Её печатает строка {line_no}, а она стоит внутри цикла (строка {loop.lineno}) - поэтому "
+                       f"печатается уже на {'первом проходе' if i == 0 else 'проходе цикла'}.")
+            if inner:
+                fix.append("Итог и особый случай печатают один раз - после цикла, а не для каждой записи.")
+            else:
+                rows = f"строки {block.lineno}-{end}" if end > block.lineno else f"строку {block.lineno}"
+                fix.append(f"Итог и особый случай печатают после цикла: выдели {rows} и сдвинь влево (Shift+Tab), чтобы "
+                           f"{'if' if isinstance(block, ast.If) else 'она'} стоял{'' if isinstance(block, ast.If) else 'а'} "
+                           f"на одном уровне с {'for' if isinstance(loop, ast.For) else 'while'}:")
+                pad = " " * loop.col_offset
+                fix.append("    " + source_line(unit.file, loop.lineno).rstrip())
+                fix.append("    " + pad + "    ...")
+                for n in range(block.lineno, end + 1):
+                    text = source_line(unit.file, n).rstrip()
+                    fix.append("    " + pad + text[block.col_offset:] if text[:block.col_offset].strip() == "" else
+                               "    " + text)
+        else:
+            fix.append(f"Её печатает строка {line_no} - в примере такой строки здесь нет.")
+        return line_no, f"строка {i + 1} вывода лишняя", fix
+    w = want[i]
+    before = f"после «{got[i - 1]}» " if i > 0 else ""
+    fix = [f"Не хватает строки «{w}»: у тебя {before}сразу «{got[i]}».", f"    ожидалось: {w}", f"    у тебя:    {got[i]}"]
+    fn = next((unit.funcs[name] for name in task.get("funcs", []) if name in unit.funcs), None)
+    line_no = printed[i] if i < len(printed) and printed[i] else 0
+    label = re.match(r"^(.*\S:)\s*-?\d+(?:\.\d+)?$", w)
+    zero = zero_if(fn) if fn is not None else None
+    if zero and label:
+        st, counter = zero
+        pad = " " * st.col_offset
+        fix.append(f"Строку «{w}» не печатает ни одна строка программы. Похоже, это итог после цикла: у if в строке "
+                   f"{st.lineno} нет else - допиши его:")
+        end = getattr(st, "end_lineno", st.lineno) or st.lineno
+        fix += ["    " + source_line(unit.file, n).rstrip() for n in range(st.lineno, end + 1)]
+        fix += [f"    {pad}else:", f"    {pad}    print(\"{label.group(1)}\", {counter})"]
+        return st.lineno, f"не хватает строки {i + 1} вывода", fix
+    fix.append(f"Строку «{w}» не печатает ни одна строка программы - допиши print, который её печатает.")
+    if not line_no:
+        line_no = fn.lineno if fn is not None else (unit.tree.body[0].lineno if unit.tree.body else 0)
+    return line_no, f"не хватает строки {i + 1} вывода", fix
 
 
 def find_print_line(unit, text):
@@ -6840,6 +7129,7 @@ PROFILES = {
     'rno2': {'tasks': [{'part': 1, 'n': 2, 'title': 'Новый прайс', 'funcs': ['discounted'], 'runs': [{'in': [], 'out': 'Новые цены: [75.0, 30.0, 1]\nСтарые цены: [100, 40, 1.2]'}]}, {'part': 1, 'n': 3, 'title': 'Зачисление из PL3', 'funcs': ['next_number', 'enroll'], 'runs': [{'in': [], 'out': "1001\n1002\nNone\n{1001: {'name': 'Анна Вебер', 'gender': 'female'}, 1002: {'name': 'Борис Клейн', 'gender': 'male'}}"}]}, {'part': 1, 'n': 4, 'title': 'Возраст по имени', 'funcs': ['guess_age'], 'runs': [{'in': [], 'out': 'anna: 50\nqzxwvk: возраст неизвестен'}]}, {'part': 2, 'n': 5, 'title': 'Удали лишнее', 'funcs': ['read_int', 'free_copies', 'menu_give'], 'runs': [{'in': ['1', '7', '1', '7', '1', '7', '2', '0'], 'out': '1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВыдано, осталось: 1\n1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВыдано, осталось: 0\n1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВсе экземпляры выданы\n1 - выдать | 0 - выход\nВыбор: 2\nНет такого пункта\n1 - выдать | 0 - выход\nВыбор: 0\nДо свидания'}]}, {'part': 2, 'n': 6, 'title': 'Оценка от 1.0 до 5.0', 'funcs': ['add_grade'], 'runs': [{'in': [], 'out': "False\nTrue\nTrue\nFalse\n{'Физика': 1.0, 'Химия': 5.0}"}]}, {'part': 2, 'n': 7, 'title': 'Город по индексу', 'funcs': ['city'], 'runs': [{'in': [], 'out': '10115: Berlin\n04109: Leipzig'}]}, {'part': 2, 'n': 8, 'title': 'Курс без падений', 'funcs': ['convert'], 'runs': [{'in': [], 'out': '20 EUR = 21.014 USD\nXYZ: курс не получен'}, {'in': [], 'out': 'USD: курс не получен\nXYZ: курс не получен', 'offline': True}]}], 'oral': ['def add(x):\n    x + 10\n\nprint(add(5))', 'def first(numbers):\n    for n in numbers:\n        return n\n\nprint(first([3, 4, 5]))', 'def double(x):\n    print(x * 2)\n\ny = double(4)\nprint(y)', 'def show():\n    print(genders)\n\ndef main():\n    genders = {"male", "female"}\n    show()\n\nmain()', 'def menu(choice):\n    if choice == "1":\n        print("Выдано")\n    elif choice == "2":\n        search()\n\nmenu("1")\nmenu("2")', 'grade = 6.0\nprint(grade > 5.0 and grade < 1.0)']},
     'sr2_2': {'tasks': [{'part': 1, 'n': 1, 'title': 'Тревога по пульсу', 'funcs': ['alarm'], 'runs': [{'in': [], 'out': 'True False False True False'}]}, {'part': 1, 'n': 2, 'title': 'Сдал экзамен', 'funcs': ['passed'], 'runs': [{'in': [], 'out': 'Сдали: [1.3, 2.0, 4.0]\nВсе оценки: [1.3, 4.7, 2.0, 5.0, 4.0]'}]}, {'part': 1, 'n': 3, 'title': 'Счёт в кафе', 'funcs': ['total'], 'runs': [{'in': [], 'out': 'Итого: 25.5'}]}, {'part': 1, 'n': 4, 'title': 'Курсы на день', 'funcs': ['show_day'], 'runs': [{'in': [], 'out': '101 Йога: свободно 7\n102 Бокс: свободно 0\nКурсов: 2\nВ этот день курсов нет'}]}]},
     'sr2_3': {'tasks': [{'part': 1, 'n': 1, 'title': 'Давление в шинах', 'funcs': ['need_pump'], 'runs': [{'in': [], 'out': 'True False False True False'}]}, {'part': 1, 'n': 2, 'title': 'Дорогие покупки', 'funcs': ['expensive'], 'runs': [{'in': [], 'out': 'Дорогие: [12.5, 40.0, 15.0]\nВсе цены: [12.5, 3.0, 10.0, 40.0, 7.5, 15.0]'}]}, {'part': 1, 'n': 3, 'title': 'Свободные комнаты', 'funcs': ['free_rooms'], 'runs': [{'in': [], 'out': '102: свободно 2\n103: свободно 1\nКомнат: 2\nСвободных комнат нет'}]}], 'starter': '# Самостоятельная СР2-3. Таймер - 20 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. На 15-й минуте - стоп: F5 в check.py и просто Enter (все задачи),\n#    исправь главное и вставь строку «Итог» в самый конец этого файла.\n#    На 20-й минуте отправь sr2_3.py и check_журнал.txt.\n\n# %% Задача 1 «Давление в шинах»\n# need_pump: float -> bool\ndef need_pump(pressure):\n    pass\n\n\nprint(need_pump(1.9), need_pump(2.0), need_pump(2.5),\n      need_pump(2.6), need_pump(2.2))\n\n# %% Задача 2 «Дорогие покупки»\n# expensive: list float -> list\ndef expensive(prices, limit):\n    pass\n\n\nprices = [12.5, 3.0, 10.0, 40.0, 7.5, 15.0]\nbig = expensive(prices, 10)\nprint("Дорогие:", big)\nprint("Все цены:", prices)\n\n# %% Задача 3 «Свободные комнаты»\n# free_rooms: dict -> None\ndef free_rooms(rooms):\n    for number in rooms:\n        room = rooms[number]       # запись этой комнаты: всё о ней бери из room\n        pass\n\n\nrooms = {\n    101: {"places": 2, "taken": 2},\n    102: {"places": 3, "taken": 1},\n    103: {"places": 1, "taken": 0},\n}\nfull = {201: {"places": 2, "taken": 2}}\nfree_rooms(rooms)\nfree_rooms(full)\n'},
+    'sr2_4': {'tasks': [{'part': 1, 'n': 1, 'title': 'Холодильник', 'funcs': ['need_repair'], 'runs': [{'in': [], 'out': 'False True False False True'}]}, {'part': 1, 'n': 2, 'title': 'Короткие треки', 'funcs': ['short_tracks'], 'runs': [{'in': [], 'out': 'Короткие: [3.5, 2.75, 1.5]\nВсе треки: [3.5, 4.0, 2.75, 6.25, 4.0, 1.5]'}]}, {'part': 1, 'n': 3, 'title': 'Не хватает до зачёта', 'funcs': ['need_points'], 'runs': [{'in': [], 'out': '1002 Анна: не хватает 5\n1003 Вера: не хватает 12\nСтудентов: 2\nВсе сдали'}]}], 'starter': '# Самостоятельная СР2-4. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. Таймер зазвенел - финиш: F5 в check.py и сделай то, что под «ФИНИШ».\n#    Потом отправь sr2_4.py и check_журнал.txt.\n\n# %% Задача 1 «Холодильник»\n# need_repair: float -> bool\ndef need_repair(temp):\n    pass\n\n\nprint(need_repair(4.0), need_repair(1.5), need_repair(6.0),\n      need_repair(2.0), need_repair(7.0))\n\n# %% Задача 2 «Короткие треки»\n# short_tracks: list float -> list\ndef short_tracks(durations, limit):\n    pass\n\n\ndurations = [3.5, 4.0, 2.75, 6.25, 4.0, 1.5]\nshort = short_tracks(durations, 4.0)\nprint("Короткие:", short)\nprint("Все треки:", durations)\n\n# %% Задача 3 «Не хватает до зачёта»\n# need_points: dict -> None\ndef need_points(students):\n    for number, student in students.items():   # готово, не меняй\n        pass\n\n\nstudents = {\n    1001: {"name": "Борис", "points": 72},\n    1002: {"name": "Анна", "points": 45},\n    1003: {"name": "Вера", "points": 38},\n}\nstrong = {\n    2001: {"name": "Дана", "points": 50},\n    2002: {"name": "Егор", "points": 91},\n}\nneed_points(students)\nneed_points(strong)\n'},
 }
 
 
@@ -6959,6 +7249,7 @@ def static_checks(unit, ctx):
     safely(check_load_returns, unit)
     safely(check_text_fields, unit)
     safely(check_key_as_record, unit)
+    safely(check_dict_unpack, unit)
     safely(check_unused_params, unit)
     safely(check_guard_and, unit)
     safely(check_eq_contradiction, unit)
@@ -7298,30 +7589,67 @@ def journal_add(path, what):
         pass
 
 
-def since_start(path):
-    """«+6:35» - сколько прошло от последнего «старт» этого файла в журнале (если старт был не раньше 6 часов назад)."""
+def journal_lines(path):
     try:
         with open(journal_file(path), encoding="utf-8") as f:
-            lines = f.read().splitlines()
+            return f.read().splitlines()
     except OSError:
-        return ""
+        return []
+
+
+def journal_time(text):
+    try:
+        return time.mktime(time.strptime(text, "%d.%m.%Y %H:%M:%S"))
+    except ValueError:
+        return None
+
+
+def start_time(path):
+    """Время последнего «старт» этого файла в журнале (секунды), если старт был не раньше 6 часов назад; иначе None."""
     name = os.path.basename(path)
-    for line in reversed(lines):
+    for line in reversed(journal_lines(path)):
         parts = line.split(" · ")
         if len(parts) >= 3 and parts[1] == name and parts[2] == "старт":
-            try:
-                sec = int(time.time() - time.mktime(time.strptime(parts[0], "%d.%m.%Y %H:%M:%S")))
-            except ValueError:
-                return ""
-            return f"+{sec // 60}:{sec % 60:02d}" if 0 <= sec <= 6 * 3600 else ""
-    return ""
+            t = journal_time(parts[0])
+            return t if t is not None and 0 <= time.time() - t <= 6 * 3600 else None
+    return None
 
 
-def journal_result(path, selected):
-    """Строка журнала после проверки: время от старта, что проверено, ✓/✗/! по задачам и «Итог», как в ответе."""
+def clock_text(sec):
+    sec = max(0, int(sec))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def since_start(path):
+    """«+6:35» - сколько прошло от последнего «старт» этого файла в журнале (если старт был не раньше 6 часов назад)."""
+    t = start_time(path)
+    return "+" + clock_text(time.time() - t) if t is not None else ""
+
+
+def journal_after_start(path):
+    """Проверки этого файла после последнего «старт»: [(время, {задача: ✓/✗/!})]."""
+    name, out = os.path.basename(path), []
+    for line in journal_lines(path):
+        parts = line.split(" · ")
+        if len(parts) < 3 or parts[1] != name:
+            continue
+        if parts[2] == "старт":
+            out = []
+            continue
+        t = journal_time(parts[0])
+        if t is None:
+            continue
+        states = {}
+        for p in parts[2:]:
+            if re.fullmatch(r"\w+ [✓✗!](, \w+ [✓✗!])*", p):
+                states = dict(re.findall(r"(\w+) ([✓✗!])", p))
+        out.append((t, states))
+    return out
+
+
+def cell_states(selected):
+    """[(ключ, заголовок, ✓/✗/!)] по ячейкам с кодом (проверенным в этот раз), как в журнале."""
     found = merge(FOUND)
-    errors = sum(1 for f in found if f["sign"] == "✗")
-    warnings = len(found) - errors
     prog = PROGRAM_NAME[0]
     cells = CELLS.get(prog, [])
     keys = {title: key for key, title in cell_keys(cells)}
@@ -7331,12 +7659,163 @@ def journal_result(path, selected):
             continue
         own = [f for f in found if f["file"] == prog and f["line"] and first <= f["line"] <= last]
         sign = "✗" if any(f["sign"] == "✗" for f in own) else "!" if own else "✓"
-        states.append(f"{keys.get(title, '?')} {sign}")
+        states.append((keys.get(title, "?"), title, sign))
+    return states
+
+
+def journal_result(path, selected):
+    """Строка журнала после проверки: время от старта, что проверено, ✓/✗/! по задачам и «Итог», как в ответе."""
+    found = merge(FOUND)
+    errors = sum(1 for f in found if f["sign"] == "✗")
+    warnings = len(found) - errors
+    keys = {title: key for key, title in cell_keys(CELLS.get(PROGRAM_NAME[0], []))}
+    states = [f"{key} {sign}" for key, _, sign in cell_states(selected)]
     total = (f"Итог: ✗ {errors} {plural(errors, 'ошибка', 'ошибки', 'ошибок')}, "
              f"! {warnings} {plural(warnings, 'совет', 'совета', 'советов')}")
     what = [since_start(path), f"задача {keys.get(selected, '?')}" if selected is not None else "все задачи",
             ", ".join(states), total]
     journal_add(path, " · ".join(w for w in what if w))
+
+
+# ---------------------------------------------------------------- часы самостоятельной: стоп, «3 минуты», финиш
+DRILL_STOP = 15 * 60        # с этой секунды от старта - ФИНИШ: задачи закончены
+DRILL_END = 20 * 60         # время вышло: отправить как есть
+DRILL_STUCK = 3 * 60        # столько задача подряд с ✗ - правило «3 минуты: оставь pass и дальше»
+DRILL_OFF = 30 * 60         # через полчаса после старта часы выключаются: исправлять после отзыва - с обычными
+                            # подсказками («ГЛАВНОЕ»), журнал по-прежнему пишется
+
+
+def drill_clock(path, selected):
+    """Часы самостоятельной (журнал ведётся и старт был): сколько прошло, фаза (задачи / финиш / время вышло) и задача,
+    на которой он застрял дольше 3 минут. Иначе None."""
+    if not is_drill(path):
+        return None
+    t0 = start_time(path)
+    if t0 is None or time.time() - t0 >= DRILL_OFF:
+        return None
+    now = time.time()
+    states = cell_states(selected)
+    history = journal_after_start(path)
+    stuck = None
+    for key, title, sign in states:
+        if sign != "✗":
+            continue
+        since = now
+        for t, st in reversed(history):
+            s = st.get(key)
+            if s is None:
+                continue
+            if s != "✗":
+                break
+            since = t
+        if now - since >= DRILL_STUCK and (stuck is None or since < stuck[2]):
+            stuck = (key, title, since)
+    cells = CELLS.get(PROGRAM_NAME[0], [])
+    tasks = [key for key, title in cell_keys(cells) if title in CODE_CELLS and title not in ORAL_CELLS]
+    sec = now - t0
+    return {"sec": sec, "phase": "over" if sec >= DRILL_END else "finish" if sec >= DRILL_STOP else "tasks",
+            "states": states, "stuck": stuck, "last": tasks[-1] if tasks else None, "file": os.path.basename(path)}
+
+
+def starter_code(key):
+    """Функции задачи key, как они стоят в заготовке листа (строки кода), или []."""
+    prof = PROFILE[0]
+    if not prof or not prof.get("starter") or not str(key).isdigit():
+        return []
+    task = next((t for t in prof.get("tasks", []) if t["n"] == int(key)), None)
+    if task is None:
+        return []
+    text = prof["starter"]
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    lines = text.splitlines()
+    out = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in task["funcs"]:
+            out += lines[node.lineno - 1:node.end_lineno]
+    return out
+
+
+def file_breakers(found, clock):
+    """Задачи, из-за которых F5 по файлу не дойдёт до конца: ячейка падает сама или в ней SyntaxError.
+    [(ключ, ошибка, строка)]."""
+    out = []
+    cells = CELLS.get(PROGRAM_NAME[0], [])
+    for key, title, _ in clock["states"]:
+        span = next(((a, b) for a, b, t in cells if t == title), None)
+        broken = next((f for f in found if f["level"] == 1 and f["sign"] == "✗" and span and f["line"] and
+                       span[0] <= f["line"] <= span[1]), None)
+        if title in CELL_CRASH:
+            out.append((key,) + CELL_CRASH[title])
+        elif broken is not None:
+            out.append((key, "SyntaxError", broken["line"]))
+    return out
+
+
+def print_clock(clock, selected):
+    """Внизу, над «Итог»: сколько прошло и правило «3 минуты» (пока идут задачи)."""
+    sec = clock_text(clock["sec"])
+    states = clock["states"]
+    if selected is None and states and all(s == "✓" for _, _, s in states):
+        say(f"Время: {sec}. Все задачи ✓ - отправь {clock['file']} и {JOURNAL_FILE}.", " ", "ok")
+        return
+    say(f"Время: {sec} из {DRILL_END // 60}. На {DRILL_STOP // 60}:00 - стоп и финиш, check.py напомнит.", " ", "dim")
+    if clock["stuck"]:
+        key, _, since = clock["stuck"]
+        more = (". Это последняя задача - значит, сразу к финишу: F5 здесь и просто Enter" if key == clock["last"] else
+                ", и переходи к следующей")
+        say(f"Задача {key} не выходит уже {clock_text(time.time() - since)}. Правило «3 минуты»: оставь в ней pass, "
+            f"как в заготовке{more}.", " ", "warn")
+
+
+def say_step(n, text, style=None):
+    """« 1. текст» - продолжение строк под текстом, а не под номером."""
+    lines = wrapped(text, "    ")
+    lines[0] = f" {n}. " + lines[0][4:]
+    for line in lines:
+        print(paint(line, style) if style else line)
+
+
+def short_code(lines):
+    """Строки кода для ответа: длинный комментарий в конце строки убрать, чтобы строка влезла в ширину."""
+    out = []
+    for line in lines:
+        if len(line) + 7 > WIDTH and "  #" in line:
+            line = line[:line.index("  #")].rstrip()
+        out.append(line)
+    return out
+
+
+def print_finish(clock, found, selected):
+    """С 15-й минуты вместо «ГЛАВНОЕ»: два шага финиша. С 20-й - «отправь как есть»."""
+    over = clock["phase"] == "over"
+    style = "err" if over else "warn"
+    print()
+    bar("━", style)
+    print(paint(f" {'ВРЕМЯ ВЫШЛО' if over else 'ФИНИШ — задачи закончены'} · прошло {clock_text(clock['sec'])}", style))
+    bar("━", style)
+    print()
+    file = clock["file"]
+    if over:
+        say(f"Отправь {file} и {JOURNAL_FILE} как есть - прямо сейчас.", " ")
+        return
+    step = 1
+    breakers = file_breakers(found, clock)
+    for key, etype, line in breakers:
+        code = short_code(starter_code(key))
+        say_step(step, f"Задача {key} ломает весь файл (строка {line}, {etype}). Не чини: верни её, как в заготовке" +
+                 (", и Ctrl+S:" if code else " (в функции - только pass), и Ctrl+S."))
+        if code:
+            code_lines(code, "     ")
+        step += 1
+    if selected is None and not breakers:
+        say_step(step, "Файл запускается целиком, все задачи проверены - больше ничего не меняй.", "ok")
+        say_step(step + 1, f"Отправь {file} и {JOURNAL_FILE}.")
+    else:
+        say_step(step, f"F5 здесь и просто Enter - проверка всех задач. Это последний шаг: потом отправь {file} и "
+                       f"{JOURNAL_FILE}.")
 
 
 def drill_start(path):
@@ -7347,9 +7826,10 @@ def drill_start(path):
     print(paint(f" СТАРТ ЗАПИСАН: {time.strftime('%H:%M')}", "ok"))
     bar("━", "ok")
     print()
-    say("Таймер идёт. Решай задачи по порядку. Сделал задачу - снова F5 здесь и номер задачи.", " ")
-    say("На 15-й минуте - F5 здесь и просто Enter (все задачи): исправь главное и вставь строку «Итог» в самый "
-        "конец своего файла.", " ")
+    say(f"Таймер - на {DRILL_STOP // 60} минут. Решай задачи по порядку. Сделал задачу - снова F5 здесь и номер "
+        "задачи.", " ")
+    say(f"Застрял на одной задаче на 3 минуты - оставь в ней pass и иди дальше. С {DRILL_STOP // 60}-й минуты "
+        "check.py вместо «ГЛАВНОЕ» покажет «ФИНИШ» - сделай то, что там написано.", " ")
     say(f"Время каждой проверки check.py пишет в {JOURNAL_FILE} рядом с твоим файлом - отправь его вместе с файлом.",
         " ", "dim")
 
@@ -7360,7 +7840,7 @@ def run_checks(ask=False):
     SPY_CACHE.clear()                       # тему Spyder читать заново: её могли сменить
     for store in (FOUND, PASSED, NOTES, BROKEN, TOP_NOTES):
         store.clear()
-    for store in (SOURCES, CELLS, ORDER, MODULES, OTHER_CELLS, CRASH_AT, CELL_FACTS, ORAL_CELLS):
+    for store in (SOURCES, CELLS, ORDER, MODULES, OTHER_CELLS, CRASH_AT, CELL_CRASH, CELL_FACTS, ORAL_CELLS):
         store.clear()
     here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
     path = FILE
@@ -7383,7 +7863,8 @@ def run_checks(ask=False):
     selected = pick_cell(os.path.basename(path), cells, ask)
     print_header(path)
     check_file(path, selected)
-    show_results(selected)
+    clock = safely(drill_clock, path, selected) if JOURNAL is not False else None
+    show_results(selected, clock)
     if is_drill(path):
         safely(journal_result, path, selected)
 
