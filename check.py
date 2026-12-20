@@ -28,7 +28,7 @@ JOURNAL = None   # журнал времени (check_журнал.txt): None - 
 import ast, builtins, contextlib, copy, difflib, importlib, importlib.machinery, importlib.util, io, json, keyword, os
 import re, shutil, subprocess, sys, tempfile, textwrap, time, traceback, types
 
-VERSION = "20.12.2026-2"
+VERSION = "20.12.2026-3"
 SELF_NAMES = {"check.py", "check_pl3.py", "check_pl4.py"}
 TEMPLATE_FILES = {"veranstaltungsverwaltung.py", "studierendenverwaltung.py", "hausverwaltung.py", "mastermind.py",
                   "bruchrechner.py", "events_lib.py", "students_lib.py", "rent_lib.py"}
@@ -2241,7 +2241,7 @@ def check_calls(unit, ctx):
                        "input(prompt)."]
                 before = source_line(ctx_file_of(ctx, fn.name), fn.lineno).strip()
                 after = before.replace(f"{fn.name}()", f"{fn.name}(prompt)", 1)
-            if model and is_empty(fn):
+            if model and is_empty(fn) and PROFILE[0] is None:
                 fix = [f"Функция {fn.name} пустая. Возьми готовую {model} из шаблона ({where_t}): она получает "
                        "вопрос, спрашивает, пока ответ не правильный, и возвращает его."]
                 if model == "read_int" and fn.name == "read_int":
@@ -2327,8 +2327,16 @@ def check_returns(unit, ctx):
         if not has_value and is_empty(fn):
             reported.add(fn.name)
             fix = [f"Функция {fn.name} ({file}, строка {fn.lineno}) пустая - в ней ничего не происходит."]
-            fix.append(f"Возьми готовую {model} из шаблона ({where_t}) - она делает именно это." if model else
-                       "Допиши её: что она должна сделать, и в конце return с результатом.")
+            doc = ast.get_docstring(fn) or ""
+            spec = parse_spec(doc) if doc else None
+            if spec and spec.get("result"):
+                # спецификация уже дана (лаба, файл от лектора на PL4): код пишут по ней, а не берут из шаблона
+                what = spec["result"] if len(spec["result"]) <= 150 else spec["result"][:147].rstrip() + "..."
+                fix.append(f"Напиши код по её спецификации - она должна вернуть: {what}")
+            elif model and PROFILE[0] is None:
+                fix.append(f"Возьми готовую {model} из шаблона ({where_t}) - она делает именно это.")
+            else:
+                fix.append("Допиши её: что она должна сделать, и в конце return с результатом.")
             add(2, "✗", unit.file, node.lineno, f"функция {fn.name} пустая, а её результат используется", fix,
                 "Результат будет None, и программа упадёт дальше.", kind="empty", key=f"empty:{fn.name}", node=call)
         elif not has_value:
@@ -6135,6 +6143,16 @@ def variations(args, consts):
     return uniq[:120]
 
 
+def int_positions(fn):
+    """Номера параметров с аннотацией int: туда не подставляем дробные числа (kuerzen(6, 0.1) - не по сигнатуре)."""
+    return {i for i, a in enumerate(fn.args.args) if isinstance(a.annotation, ast.Name) and a.annotation.id == "int"}
+
+
+def fits_signature(fn, cand, ints=None):
+    ints = int_positions(fn) if ints is None else ints
+    return not any(i < len(cand) and isinstance(cand[i], float) for i in ints)
+
+
 def call_safely(fn, args, sandbox, unit):
     r = run_code(lambda: fn(*copy.deepcopy(args)), {}, sandbox, files={unit.path}, limit=20000)
     if r["error"] or r["limit"] or r["waiting"]:
@@ -6240,8 +6258,9 @@ def distinguish(unit, sandbox, tests, fn, mutant, consts):
     if ns_orig is None or ns_mut is None:
         return None
     base_args = literal_args(unit, tests, fn.name)
+    ints = int_positions(fn)
     for args, _ in base_args:
-        for cand in [args] + variations(args, consts):
+        for cand in [args] + [c for c in variations(args, consts) if fits_signature(fn, c, ints)]:
             a = call_safely(ns_orig[fn.name], cand, sandbox, unit)
             b = call_safely(ns_mut[fn.name], cand, sandbox, unit)
             if a[0] == "ok" and (b[0] != "ok" or not values_equal(a[1], b[1])):
@@ -6275,7 +6294,7 @@ def check_negative_tests(unit, sandbox, tests):
             consts = sorted({n.value for n in ast.walk(fn) if isinstance(n, ast.Constant) and
                              isinstance(n.value, (int, float)) and not isinstance(n.value, bool)})
             for args, _ in literal_args(unit, tests, fn.name):
-                for cand in variations(args, consts):
+                for cand in [c for c in variations(args, consts) if fits_signature(fn, c)]:
                     r = call_safely(ns[fn.name], cand, sandbox, unit)
                     if r[0] == "ok" and r[1] is None:
                         example = cand
@@ -7492,7 +7511,7 @@ PROFILES = {
     'lab12': {'tasks': [{'part': 1, 'n': 1, 'title': 'Медиана', 'funcs': ['median'], 'runs': [{'in': ['5 1 3'], 'out': 'Числа через пробел: 5 1 3\nМедиана: 3.0'}, {'in': ['4 1 3 2'], 'out': 'Числа через пробел: 4 1 3 2\nМедиана: 2.5'}, {'in': [''], 'out': 'Числа через пробел: \nЧисел нет'}]}, {'part': 1, 'n': 2, 'title': 'Большие буквы', 'funcs': ['uppercase'], 'runs': [{'in': ['мама МЫЛА Раму'], 'out': 'Слова через пробел: мама МЫЛА Раму\nСлова: МАМА МЫЛА РАМУ\nИзменилось: 2'}, {'in': ['кот, пёс!'], 'out': 'Слова через пробел: кот, пёс!\nСлова: КОТ, ПЁС!\nИзменилось: 2'}]}, {'part': 1, 'n': 3, 'title': 'Чужой код: heron', 'funcs': ['heron'], 'runs': []}, {'part': 2, 'n': 1, 'title': 'Объём коробки по спецификациям', 'funcs': ['is_vector', 'dot_product', 'cross_product', 'triple_product', 'box_volume'], 'runs': []}, {'part': 2, 'n': 2, 'title': 'Периметр многоугольника', 'funcs': ['parse_point', 'distance', 'perimeter'], 'runs': [{'in': ['0 0', '4 0', '4 3', '0 3', ''], 'out': 'Вершина (x y): 0 0\nВершина (x y): 4 0\nВершина (x y): 4 3\nВершина (x y): 0 3\nВершина (x y): \nПериметр: 14.00'}, {'in': ['1 1', '2 2', ''], 'out': 'Вершина (x y): 1 1\nВершина (x y): 2 2\nВершина (x y): \nЭто не многоугольник: нужно хотя бы три вершины'}]}]},
     'lab13': {'tasks': [{'part': 1, 'n': 1, 'title': 'Тесты для НОД', 'funcs': ['gcd'], 'runs': [], 'bugs': 3}, {'part': 1, 'n': 2, 'title': 'Сначала тесты', 'funcs': ['average'], 'runs': [], 'bugs': 0}, {'part': 1, 'n': 3, 'title': 'Сделай тестируемой', 'funcs': ['ticket_price'], 'runs': [], 'bugs': 0}, {'part': 2, 'n': 1, 'title': 'Тест-драйвер для мероприятий', 'funcs': ['free_places', 'event_line', 'next_number'], 'runs': [], 'bugs': 3}, {'part': 2, 'n': 2, 'title': 'День недели', 'funcs': ['is_leap', 'days_in_month', 'weekday'], 'runs': [{'in': ['7.12.2026'], 'out': 'Дата (день.месяц.год): 7.12.2026\n7.12.2026: понедельник'}, {'in': ['29.2.2024'], 'out': 'Дата (день.месяц.год): 29.2.2024\n29.2.2024: четверг'}], 'bugs': 0}]},
     'lab14': {'tasks': [{'part': 1, 'n': 1, 'title': 'НОД: негативные тесты', 'funcs': ['gcd'], 'runs': [], 'bugs': 0}, {'part': 1, 'n': 2, 'title': 'Оценка по баллам', 'funcs': ['grade'], 'runs': [], 'bugs': 4}, {'part': 1, 'n': 3, 'title': 'Побочные эффекты', 'funcs': ['remove_negatives', 'count_positive'], 'runs': [], 'bugs': 0}, {'part': 1, 'n': 4, 'title': 'Код от ИИ: сохранение в JSON', 'funcs': ['save_students', 'load_students'], 'runs': [], 'bugs': 0}, {'part': 2, 'n': 1, 'title': 'Тесты для двоичного поиска', 'funcs': ['binary_search'], 'runs': [], 'bugs': 5}, {'part': 2, 'n': 2, 'title': 'Парковка', 'funcs': ['parking_fee', 'parse_time'], 'runs': [{'in': ['2:15'], 'out': 'Время стоянки (часы:минуты): 2:15\nК оплате: 6 евро'}, {'in': ['0:20'], 'out': 'Время стоянки (часы:минуты): 0:20\nК оплате: 0 евро'}, {'in': ['abc'], 'out': 'Время стоянки (часы:минуты): abc\nНеверное время'}], 'bugs': 0}]},
-    'lab15': {'tasks': [{'part': 1, 'n': 1, 'title': 'Сокращённое имя', 'funcs': ['short_name'], 'runs': [], 'bugs': 0}, {'part': 1, 'n': 2, 'title': 'От тестов к коду', 'funcs': ['bonus_points'], 'runs': [], 'bugs': 0}, {'part': 1, 'n': 3, 'title': 'От кода к спецификации', 'funcs': ['judge_score'], 'runs': [], 'bugs': 0}, {'part': 2, 'n': 1, 'title': 'Сделай тестируемой: счёт за свет', 'funcs': ['used_energy', 'energy_price'], 'runs': [{'in': ['1200', '1350', '1350', '1500'], 'out': 'Прошлые показания: 1200\nНовые показания: 1350\nРасход: 150 кВтч, к оплате: 52.50 евро\nВсего по всем счетам: 52.50 евро\nПрошлые показания: 1350\nНовые показания: 1500\nРасход: 150 кВтч, к оплате: 52.50 евро\nВсего по всем счетам: 105.00 евро'}], 'bugs': 0}, {'part': 2, 'n': 2, 'title': 'Треугольник', 'funcs': ['parse_sides', 'triangle_kind'], 'runs': [{'in': ['3 4 5'], 'out': 'Стороны через пробел: 3 4 5\nТреугольник: разносторонний'}, {'in': ['1 2 3'], 'out': 'Стороны через пробел: 1 2 3\nИз таких отрезков треугольник не сложить'}, {'in': ['3 4'], 'out': 'Стороны через пробел: 3 4\nНужно три числа через пробел'}], 'bugs': 0}]},
+    'lab15': {'tasks': [{'part': 1, 'n': 1, 'title': 'Сокращённое имя', 'funcs': ['short_name'], 'runs': [], 'bugs': 0}, {'part': 1, 'n': 2, 'title': 'От тестов к коду', 'funcs': ['bonus_points'], 'runs': [], 'bugs': 0}, {'part': 1, 'n': 3, 'title': 'От кода к спецификации', 'funcs': ['judge_score'], 'runs': [], 'bugs': 0}, {'part': 1, 'n': 4, 'title': 'Файл от лектора: дроби', 'funcs': ['ggt', 'kuerzen', 'addieren'], 'runs': [], 'bugs': 0}, {'part': 2, 'n': 1, 'title': 'Сделай тестируемой: счёт за свет', 'funcs': ['used_energy', 'energy_price'], 'runs': [{'in': ['1200', '1350', '1350', '1500'], 'out': 'Прошлые показания: 1200\nНовые показания: 1350\nРасход: 150 кВтч, к оплате: 52.50 евро\nВсего по всем счетам: 52.50 евро\nПрошлые показания: 1350\nНовые показания: 1500\nРасход: 150 кВтч, к оплате: 52.50 евро\nВсего по всем счетам: 105.00 евро'}], 'bugs': 0}, {'part': 2, 'n': 2, 'title': 'Треугольник', 'funcs': ['parse_sides', 'triangle_kind'], 'runs': [{'in': ['3 4 5'], 'out': 'Стороны через пробел: 3 4 5\nТреугольник: разносторонний'}, {'in': ['1 2 3'], 'out': 'Стороны через пробел: 1 2 3\nИз таких отрезков треугольник не сложить'}, {'in': ['3 4'], 'out': 'Стороны через пробел: 3 4\nНужно три числа через пробел'}], 'bugs': 0}]},
     'rno2': {'tasks': [{'part': 1, 'n': 2, 'title': 'Новый прайс', 'funcs': ['discounted'], 'runs': [{'in': [], 'out': 'Новые цены: [75.0, 30.0, 1]\nСтарые цены: [100, 40, 1.2]'}]}, {'part': 1, 'n': 3, 'title': 'Зачисление из PL3', 'funcs': ['next_number', 'enroll'], 'runs': [{'in': [], 'out': "1001\n1002\nNone\n{1001: {'name': 'Анна Вебер', 'gender': 'female'}, 1002: {'name': 'Борис Клейн', 'gender': 'male'}}"}]}, {'part': 1, 'n': 4, 'title': 'Возраст по имени', 'funcs': ['guess_age'], 'runs': [{'in': [], 'out': 'anna: 50\nqzxwvk: возраст неизвестен'}]}, {'part': 2, 'n': 5, 'title': 'Удали лишнее', 'funcs': ['read_int', 'free_copies', 'menu_give'], 'runs': [{'in': ['1', '7', '1', '7', '1', '7', '2', '0'], 'out': '1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВыдано, осталось: 1\n1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВыдано, осталось: 0\n1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВсе экземпляры выданы\n1 - выдать | 0 - выход\nВыбор: 2\nНет такого пункта\n1 - выдать | 0 - выход\nВыбор: 0\nДо свидания'}]}, {'part': 2, 'n': 6, 'title': 'Оценка от 1.0 до 5.0', 'funcs': ['add_grade'], 'runs': [{'in': [], 'out': "False\nTrue\nTrue\nFalse\n{'Физика': 1.0, 'Химия': 5.0}"}]}, {'part': 2, 'n': 7, 'title': 'Город по индексу', 'funcs': ['city'], 'runs': [{'in': [], 'out': '10115: Berlin\n04109: Leipzig'}]}, {'part': 2, 'n': 8, 'title': 'Курс без падений', 'funcs': ['convert'], 'runs': [{'in': [], 'out': '20 EUR = 21.014 USD\nXYZ: курс не получен'}, {'in': [], 'out': 'USD: курс не получен\nXYZ: курс не получен', 'offline': True}]}], 'oral': ['def add(x):\n    x + 10\n\nprint(add(5))', 'def first(numbers):\n    for n in numbers:\n        return n\n\nprint(first([3, 4, 5]))', 'def double(x):\n    print(x * 2)\n\ny = double(4)\nprint(y)', 'def show():\n    print(genders)\n\ndef main():\n    genders = {"male", "female"}\n    show()\n\nmain()', 'def menu(choice):\n    if choice == "1":\n        print("Выдано")\n    elif choice == "2":\n        search()\n\nmenu("1")\nmenu("2")', 'grade = 6.0\nprint(grade > 5.0 and grade < 1.0)']},
     'sr2_2': {'tasks': [{'part': 1, 'n': 1, 'title': 'Тревога по пульсу', 'funcs': ['alarm'], 'runs': [{'in': [], 'out': 'True False False True False'}]}, {'part': 1, 'n': 2, 'title': 'Сдал экзамен', 'funcs': ['passed'], 'runs': [{'in': [], 'out': 'Сдали: [1.3, 2.0, 4.0]\nВсе оценки: [1.3, 4.7, 2.0, 5.0, 4.0]'}]}, {'part': 1, 'n': 3, 'title': 'Счёт в кафе', 'funcs': ['total'], 'runs': [{'in': [], 'out': 'Итого: 25.5'}]}, {'part': 1, 'n': 4, 'title': 'Курсы на день', 'funcs': ['show_day'], 'runs': [{'in': [], 'out': '101 Йога: свободно 7\n102 Бокс: свободно 0\nКурсов: 2\nВ этот день курсов нет'}]}]},
     'sr2_3': {'tasks': [{'part': 1, 'n': 1, 'title': 'Давление в шинах', 'funcs': ['need_pump'], 'runs': [{'in': [], 'out': 'True False False True False'}]}, {'part': 1, 'n': 2, 'title': 'Дорогие покупки', 'funcs': ['expensive'], 'runs': [{'in': [], 'out': 'Дорогие: [12.5, 40.0, 15.0]\nВсе цены: [12.5, 3.0, 10.0, 40.0, 7.5, 15.0]'}]}, {'part': 1, 'n': 3, 'title': 'Свободные комнаты', 'funcs': ['free_rooms'], 'runs': [{'in': [], 'out': '102: свободно 2\n103: свободно 1\nКомнат: 2\nСвободных комнат нет'}]}], 'starter': '# Самостоятельная СР2-3. Таймер - 20 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. На 15-й минуте - стоп: F5 в check.py и просто Enter (все задачи),\n#    исправь главное и вставь строку «Итог» в самый конец этого файла.\n#    На 20-й минуте отправь sr2_3.py и check_журнал.txt.\n\n# %% Задача 1 «Давление в шинах»\n# need_pump: float -> bool\ndef need_pump(pressure):\n    pass\n\n\nprint(need_pump(1.9), need_pump(2.0), need_pump(2.5),\n      need_pump(2.6), need_pump(2.2))\n\n# %% Задача 2 «Дорогие покупки»\n# expensive: list float -> list\ndef expensive(prices, limit):\n    pass\n\n\nprices = [12.5, 3.0, 10.0, 40.0, 7.5, 15.0]\nbig = expensive(prices, 10)\nprint("Дорогие:", big)\nprint("Все цены:", prices)\n\n# %% Задача 3 «Свободные комнаты»\n# free_rooms: dict -> None\ndef free_rooms(rooms):\n    for number in rooms:\n        room = rooms[number]       # запись этой комнаты: всё о ней бери из room\n        pass\n\n\nrooms = {\n    101: {"places": 2, "taken": 2},\n    102: {"places": 3, "taken": 1},\n    103: {"places": 1, "taken": 0},\n}\nfull = {201: {"places": 2, "taken": 2}}\nfree_rooms(rooms)\nfree_rooms(full)\n'},
