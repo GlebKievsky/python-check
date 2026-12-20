@@ -28,11 +28,11 @@ JOURNAL = None   # журнал времени (check_журнал.txt): None - 
 import ast, builtins, contextlib, copy, difflib, importlib, importlib.machinery, importlib.util, io, json, keyword, os
 import re, shutil, subprocess, sys, tempfile, textwrap, time, traceback, types
 
-VERSION = "19.12.2026-3"
+VERSION = "20.12.2026-1"
 SELF_NAMES = {"check.py", "check_pl3.py", "check_pl4.py"}
 TEMPLATE_FILES = {"veranstaltungsverwaltung.py", "studierendenverwaltung.py", "hausverwaltung.py", "mastermind.py",
                   "bruchrechner.py", "events_lib.py", "students_lib.py", "rent_lib.py"}
-DATA_ENDINGS = (".pkl", ".pickle", ".dat", ".bin")
+DATA_ENDINGS = (".pkl", ".pickle", ".dat", ".bin", ".json")
 STDLIB_NAMES = {"pickle", "random", "math", "os", "sys", "time", "json", "copy", "datetime", "string", "statistics"}
 THEME_WORDS = {"events", "event", "data", "tenants", "tenant", "students", "student", "entries"}
 READ_INT_CODE = [              # read_int из шаблона мероприятий (events_lib.py) - для подсказки «функция пустая»
@@ -2312,7 +2312,7 @@ def check_returns(unit, ctx):
             continue
         if isinstance(fn.returns, ast.Constant) and fn.returns.value is None:
             continue                            # -> None: функция и не должна ничего возвращать
-        if isinstance(parent, ast.Call) and call_name(parent) in ("check_equal", "check_close") and \
+        if isinstance(parent, ast.Call) and call_name(parent) in ASSERT_HELPERS and \
                 len(parent.args) >= 2 and isinstance(parent.args[1], ast.Constant) and parent.args[1].value is None:
             continue                            # тест сам проверяет, что ответ - None
         file = funcs.get(fn.name, (None, unit.file))[1] if unit is ctx["prog"] else unit.file
@@ -2718,6 +2718,21 @@ def check_files(unit):
                     ["pickle читает байты, поэтому файл открывают \"rb\"."], "Иначе ошибка при загрузке.",
                     kind="pickle", node=c, before=line.strip(), after=fixed)
         for c in calls:
+            if call_name(c) == "open" and "json.dump" in names:
+                mode = next((str(a.value) for a in c.args[1:2] if isinstance(a, ast.Constant)), "r")
+                if "b" in mode:
+                    line = source_line(unit.file, c.lineno)
+                    add(2, "✗", unit.file, c.lineno, f"json.dump в файл, открытый как \"{mode}\"",
+                        ["json пишет текст, а не байты: файл открывают \"w\" (и encoding=\"utf-8\")."],
+                        "Иначе TypeError при сохранении.", kind="jsonmode", node=c, before=line.strip(),
+                        after=line.strip().replace(f'"{mode}"', '"w", encoding="utf-8"', 1))
+            if call_name(c) == "json.load" and inside(c, unit.parent, (ast.Try,)) is None:
+                add(5, "!", unit.file, c.lineno, f"загрузка json.load без try в {fn.name}",
+                    ["Файла может не быть (первый запуск) или он пустой / испорчен. Оберни загрузку так:"] +
+                    load_try_lines(True),
+                    "Без try программа падает при старте, если файла нет или он испорчен.", kind="loadtry",
+                    key=f"loadtry:{unit.file}:{c.lineno}", node=c)
+        for c in calls:
             if call_name(c) == "pickle.load":
                 if len(c.args) != 1:
                     add(2, "✗", unit.file, c.lineno, "pickle.load с лишними значениями в скобках",
@@ -2894,19 +2909,21 @@ def check_calls_style(unit, ctx):
                         ["Склеивать текст и число через + нельзя (TypeError). Пиши f-строку."],
                         "Программа упадёт, когда дойдёт сюда.", kind="strplus", key=f"strplus:{node.lineno}",
                         node=node, before=segment(unit, node), after=shown)
-            if isinstance(node, ast.Call) and call_name(node) == "pickle.dump" and len(node.args) == 2 \
-                    and isinstance(node.args[0], ast.Name) and node.args[0].id in handles:
-                add(2, "✗", unit.file, node.lineno, "pickle.dump: файл и данные перепутаны местами",
-                    ["pickle.dump(что, куда): сначала данные, потом файл."], "Иначе TypeError при сохранении.",
+            lib = call_name(node).split(".")[0] if isinstance(node, ast.Call) else ""
+            if isinstance(node, ast.Call) and call_name(node) in ("pickle.dump", "json.dump") and \
+                    len(node.args) == 2 and isinstance(node.args[0], ast.Name) and node.args[0].id in handles:
+                add(2, "✗", unit.file, node.lineno, f"{lib}.dump: файл и данные перепутаны местами",
+                    [f"{lib}.dump(что, куда): сначала данные, потом файл."], "Иначе ошибка при сохранении.",
                     kind="dumporder", node=node, before=segment(unit, node),
-                    after=f"pickle.dump({segment(unit, node.args[1])}, {node.args[0].id})")
-            if isinstance(node, ast.Call) and call_name(node) == "pickle.load" and len(node.args) == 1 and handles \
-                    and isinstance(node.args[0], ast.Name) and node.args[0].id not in handles:
+                    after=f"{lib}.dump({segment(unit, node.args[1])}, {node.args[0].id})")
+            if isinstance(node, ast.Call) and call_name(node) in ("pickle.load", "json.load") and \
+                    len(node.args) == 1 and handles and isinstance(node.args[0], ast.Name) and \
+                    node.args[0].id not in handles:
                 h = sorted(handles)[0]
-                add(2, "✗", unit.file, node.lineno, f"pickle.load({node.args[0].id}): нужен открытый файл, а не имя",
+                add(2, "✗", unit.file, node.lineno, f"{lib}.load({node.args[0].id}): нужен открытый файл, а не имя",
                     [f"Передай файл из with open(...) as {h}."],
                     "Иначе загрузка всегда падает (а с try - молча начинает с пустыми данными).", kind="loadarg",
-                    node=node, before=segment(unit, node), after=f"pickle.load({h})")
+                    node=node, before=segment(unit, node), after=f"{lib}.load({h})")
 
 
 def check_data_names(ctx):
@@ -3057,6 +3074,80 @@ def check_key_as_record(unit):
                  f"{int_keyed(unit).get(source, [101])[0]}. У номера нет полей. " + where],
                 "Python упадёт: TypeError ... is not subscriptable.", kind="keyrec", key=f"keyrec:{var}:{n.lineno}",
                 node=n.value, before=line.strip(), after=fixed.strip())
+
+
+def json_int_keys(ctx):
+    """В программе (с её модулями) записи хранятся под ключами-числами: {1001: ...}, d[number] = ... при
+    number = int(...) / read_int(...) / next_number(...). Пример ключа или None."""
+    units = [u for u in [ctx["prog"]] + list(ctx["mods"].values()) if u.tree is not None]
+    placeholder = None
+    for u in units:
+        keyed = int_keyed(u)
+        for keys in keyed.values():
+            if keys and keys[0] != 1:
+                return keys[0]
+            placeholder = 1001
+    numbers = {}                    # функции, которые дают номер: return 1001 / return max(d) + 1 (naechste_nummer)
+    for u in units:
+        for fn in functions_in(u.tree):
+            for r in own_statements(fn):
+                if isinstance(r, ast.Return) and r.value is not None:
+                    v = r.value
+                    if isinstance(v, ast.Constant) and isinstance(v.value, int) and not isinstance(v.value, bool):
+                        numbers.setdefault(fn.name, v.value)
+                    elif isinstance(v, ast.BinOp) and isinstance(v.op, ast.Add) and \
+                            isinstance(v.right, ast.Constant) and isinstance(v.right.value, int):
+                        numbers.setdefault(fn.name, 1001)
+    for u in units:
+        made = {t.id: numbers[call_name(n.value).split(".")[-1]] for n in ast.walk(u.tree)
+                if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) and
+                call_name(n.value).split(".")[-1] in numbers for t in n.targets if isinstance(t, ast.Name)}
+        for n in ast.walk(u.tree):
+            if isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store) and isinstance(n.slice, ast.Name) and \
+                    n.slice.id in made:
+                return made[n.slice.id]
+    return placeholder
+
+
+def keys_converted(scope):
+    """После загрузки ключам вернули int: {int(k): v for ...}, new[int(k)] = v, json.load(..., object_hook=...)."""
+    for n in ast.walk(scope):
+        if isinstance(n, ast.DictComp) and isinstance(n.key, ast.Call) and call_name(n.key) == "int":
+            return True
+        if isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store) and isinstance(n.slice, ast.Call) and \
+                call_name(n.slice) == "int":
+            return True
+        if isinstance(n, ast.Call) and call_name(n) in ("json.load", "json.loads") and \
+                any(k.arg in ("object_hook", "object_pairs_hook") for k in n.keywords):
+            return True
+    return False
+
+
+def check_json_keys(unit, ctx):
+    """json.load: ключи словаря в JSON - всегда строки. Записи с номерами 1001, 1002 после перезапуска лежат под
+    "1001", "1002", и students[1001] их не находит (лекция 19.12: Persistenz mit JSON в Studierendenverwaltung)."""
+    sample = json_int_keys(ctx)
+    if sample is None:
+        return
+    for load in [c for c in ast.walk(unit.tree) if isinstance(c, ast.Call) and call_name(c) in ("json.load",
+                                                                                               "json.loads")]:
+        scope = inside(load, unit.parent, (ast.FunctionDef,)) or unit.tree
+        if keys_converted(scope):
+            continue
+        stmt = stmt_of(unit, load)
+        line = source_line(unit.file, stmt.lineno)
+        pad = " " * stmt.col_offset
+        target = stmt.targets[0].id if isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Name) else None
+        fix = [f"JSON хранит ключи словаря только строками: после сохранения {sample} станет \"{sample}\", и после "
+               f"перезапуска поиск по номеру {sample} запись не найдёт. Сразу после загрузки верни ключам int:"]
+        if target:
+            fix += [f"    {line.strip()}", f"    {target} = {{int(k): v for k, v in {target}.items()}}"]
+        else:
+            fix += [f"    data = {segment(unit, load)}", "    return {int(k): v for k, v in data.items()}"]
+        add(3, "✗", unit.file, load.lineno, f"после {call_name(load)} ключи-номера станут строками ({sample} → "
+            f"\"{sample}\")", fix, "pickle хранит ключи как есть, а JSON - только строками. Ловушка проверки «код от "
+                                    "ИИ» с лекции 19.12.", kind="jsonkeys", key=f"jsonkeys:{unit.file}:{load.lineno}",
+            node=load)
 
 
 def assigned_from(unit, name, kinds, calls=()):
@@ -4064,7 +4155,7 @@ def side_effects(fn, funcs=None, seen=None):
                 out.append("печатает")
             elif name == "input":
                 out.append("спрашивает input")
-            elif name == "open" or name.startswith("pickle.dump"):
+            elif name == "open" or name.startswith(("pickle.dump", "json.dump")):
                 out.append("пишет файл")
             elif isinstance(n.func, ast.Attribute) and n.func.attr in MUTATORS and isinstance(n.func.value, ast.Name) \
                     and n.func.value.id in params:
@@ -4189,7 +4280,7 @@ def check_load_returns(unit):
     """Лаба 9: прочитал из файла, а в конце return начальные данные - после перезапуска всё «пропадает»."""
     for fn in functions_in(unit.tree):
         loads = [n for n in own_statements(fn) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
-                 and call_name(n.value) == "pickle.load"]
+                 and call_name(n.value) in ("pickle.load", "json.load")]
         if not loads or not fn.body or not isinstance(fn.body[-1], ast.Return) or fn.body[-1].value is None:
             continue
         derived = {t.id for n in loads for t in n.targets if isinstance(t, ast.Name)}
@@ -4528,21 +4619,55 @@ FIELD = {
     "pre": re.compile(r"^\s*(предусловие|vorbedingung|precondition)\s*:\s*(.*)$", re.I),
     "side": re.compile(r"^\s*(побочн\w*\s+эффект\w*|seiteneffekt\w*|nebeneffekt\w*|nebenwirkung\w*)\s*:\s*(.*)$", re.I),
 }
-HELPER_PREFIXES = ("test", "check_", "run_all", "assert")
+HELPER_PREFIXES = ("test", "check_", "run_all", "assert", "annahme")
+EQUAL_HELPERS = ("check_equal", "annahme_gleich")      # (то, что вернула функция, ожидаемое, сообщение)
+CLOSE_HELPERS = ("check_close",)
+ASSERT_HELPERS = EQUAL_HELPERS + CLOSE_HELPERS
 
 
 def is_helper(name):
     return name == "main" or name.startswith(HELPER_PREFIXES) or name in ("check",)
 
 
+# numpydoc - так docstring пишет лектор (19.12, слайд «Docstrings») и так его вставляет Spyder: """ + Enter под def
+SECTION = re.compile(r"^\s*(parameters?|params?|arguments?|args|returns?|rückgabe\w*|rueckgabe\w*|yields?|raises?|"
+                     r"notes?|examples?|see also|vorbedingung\w*|preconditions?|nachbedingung\w*|seiteneffekt\w*|"
+                     r"side effects?)\s*:?\s*$", re.I)
+DASHES = re.compile(r"^\s*-{3,}\s*$")
+SECTION_KIND = (("param", ("param", "argument", "args")), ("result", ("return", "rückgabe", "rueckgabe", "yield",
+                                                                       "nachbedingung")),
+                ("pre", ("vorbedingung", "precondition")), ("side", ("seiteneffekt", "side effect")))
+SPYDER_PLACEHOLDERS = re.compile(r"\bDESCRIPTION\b|:\s*TYPE\s*$|^\s*TYPE\s*$")
+
+
+def section_kind(word):
+    word = word.lower()
+    return next((kind for kind, stems in SECTION_KIND if word.startswith(stems)), "other")
+
+
 def parse_spec(doc):
-    """Поля docstring-спецификации: описание, сигнатура, параметры, результат (с продолжением строк) и т. д."""
-    spec = {"desc": "", "sig": None, "params": [], "result": None, "pre": None, "side": None}
+    """Поля docstring-спецификации: описание, сигнатура, параметры, результат (с продолжением строк) и т. д.
+    Понимает и подписи строками («Vorbedingung: ...», «Результат: ...»), и разделы numpydoc, как у лектора и в
+    заготовке Spyder: «Parameters» / «----------» / «x : int», «Returns» / «-------» / «int»."""
+    spec = {"desc": "", "sig": None, "params": [], "result": None, "pre": None, "side": None, "style": "lines"}
     current = None
-    for raw in doc.split("\n"):
+    section, base = None, None
+    lines = doc.split("\n")
+    skip = False
+    for k, raw in enumerate(lines):
+        if skip:
+            skip = False
+            continue
         line = raw.rstrip()
         if not line.strip():
             current = None
+            continue
+        head = SECTION.match(line)
+        if head and k + 1 < len(lines) and DASHES.match(lines[k + 1]):
+            section, base, skip, current = section_kind(head.group(1)), None, True, None
+            spec["style"] = "numpy"
+            if section in ("result", "pre", "side") and spec[section] is None:
+                spec[section] = ""
             continue
         matched = False
         for key, rx in FIELD.items():
@@ -4555,14 +4680,116 @@ def parse_spec(doc):
                 else:
                     spec[key] = m.group(2).strip()
                     current = key
+                section = None
                 break
         if matched:
+            continue
+        if section == "param":
+            indent = len(raw) - len(raw.lstrip())
+            if base is None:
+                base = indent
+            m = re.match(r"^\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*(?::\s*(.*))?$", line)
+            if indent <= base and m:
+                names = [p.strip() for p in m.group(1).split(",")]
+                spec["params"] += names
+                for p in names:
+                    spec.setdefault("ptypes", {})[p] = (m.group(2) or "").strip()
+            continue
+        if section in ("result", "pre", "side"):
+            spec[section] = (spec[section] + " " + line.strip()).strip()
+            continue
+        if section == "other":
             continue
         if current and raw.startswith((" ", "\t")) and spec.get(current) is not None:
             spec[current] += " " + line.strip()
         elif not spec["desc"] and current is None:
             spec["desc"] = line.strip()
     return spec
+
+
+def fully_annotated(fn):
+    """Сигнатура прямо в def: у каждого параметра тип и есть -> (как def ggt(a:int, b:int) -> int: у лектора)."""
+    return fn.returns is not None and all(a.annotation is not None for a in fn.args.args if a.arg != "self")
+
+
+def spec_style(unit):
+    """Как оформлены спецификации в этом файле: "numpy" (Parameters / Returns, как вставляет Spyder), "de" (подписи
+    лектора: Signatur, Parameter, Rückgabewert, Vorbedingung, Seiteneffekte) или "ru" (наши лекции 11-15)."""
+    styles = []
+    for fn in functions_in(unit.tree):
+        doc = ast.get_docstring(fn) or ""
+        if not doc:
+            continue
+        if parse_spec(doc)["style"] == "numpy":
+            styles.append("numpy")
+        elif re.search(r"(?im)^\s*(signatur|rückgabe\w*|rueckgabe\w*|vorbedingung|seiteneffekt\w*|parameter\s+\w)",
+                       doc):
+            styles.append("de")
+        elif re.search(r"(?im)^\s*(сигнатура|результат|предусловие|побочн)", doc):
+            styles.append("ru")
+    return max(("de", "numpy", "ru"), key=lambda s: styles.count(s)) if styles else "ru"
+
+
+LABELS = {   # подписи пунктов спецификации в стиле файла: (как назвать в тексте, строка-заготовка)
+    "ru": {"sig": "Сигнатура", "param": "Параметр", "result": "Результат", "pre": "Предусловие",
+           "side": "Побочные эффекты", "none": "нет"},
+    "de": {"sig": "Signatur", "param": "Parameter", "result": "Rückgabewert", "pre": "Vorbedingung",
+           "side": "Seiteneffekte", "none": "Keine"},
+    "numpy": {"sig": "Signatur", "param": "Parameters", "result": "Returns", "pre": "Vorbedingung",
+              "side": "Seiteneffekte", "none": "Keine"},
+}
+
+
+def call_assigned_before(unit, node, name):
+    """Вызов, результат которого положили в name последним перед строкой node (в той же функции): erg = ggt(13,35)."""
+    fn = inside(node, unit.parent, (ast.FunctionDef,))
+    best = None
+    for st in ast.walk(fn) if fn is not None else []:
+        if isinstance(st, ast.Assign) and getattr(st, "lineno", 0) < node.lineno and isinstance(st.value, ast.Call) and \
+                any(isinstance(t, ast.Name) and t.id == name for t in st.targets):
+            if best is None or st.lineno > best.lineno:
+                best = st
+    return best.value if best is not None else None
+
+
+def effects_text(effects, style):
+    """Побочные эффекты словами того же языка, что подписи спецификации: в немецкой - по-немецки."""
+    if style == "ru":
+        return ", ".join(effects)
+    words = {"печатает": "Ausgabe auf der Konsole", "спрашивает input": "Eingabe von der Konsole",
+             "пишет файл": "schreibt eine Datei", "случайность": "Zufallszahlen"}
+    return ", ".join(words.get(e, re.sub(r"^меняет (\w+)", r"ändert \1", e)) for e in effects)
+
+
+def assertion_call(unit, node):
+    """Проверка теста check_equal / annahme_gleich: что проверяют - вызов функции. У лектора сначала
+    erg = ggt(13,35), потом annahme_gleich(erg, 1, ...) - тогда берём вызов из присваивания перед проверкой."""
+    if not node.args:
+        return None
+    first = node.args[0]
+    if isinstance(first, ast.Call):
+        return first
+    if isinstance(first, ast.Name):
+        return call_assigned_before(unit, node, first.id)
+    return None
+
+
+def helper_style(unit):
+    """Чем проверяет тесты этот файл: "annahme" (annahme_gleich, как у лектора 19.12) или "check" (check_equal)."""
+    for n in ast.walk(unit.tree):
+        if (isinstance(n, ast.FunctionDef) and n.name.startswith("annahme")) or \
+                (isinstance(n, ast.Call) and call_name(n).startswith("annahme")):
+            return "annahme"
+    return "check"
+
+
+def test_check_line(unit, call, expected, label, args_text=None):
+    """Строка-проверка для подсказки в стиле файла: check_equal(f(5), 7, "граница") или, как у лектора,
+    annahme_gleich(f(5), 7, " TF: 5 -> 7")."""
+    if helper_style(unit) == "annahme":
+        shown = args_text if args_text is not None else re.sub(r"^\w+\((.*)\)$", r"\1", call)
+        return f"annahme_gleich({call}, {expected}, \" TF: {shown} -> {expected}\")"
+    return f"check_equal({call}, {expected}, \"{label}\")"
 
 
 def split_types(text):
@@ -4625,8 +4852,10 @@ def literal_types(unit, fn):
                     continue
                 if type(v) in TYPE_WORDS:
                     seen[i].add(TYPE_WORDS[type(v)])
-        if isinstance(node, ast.Call) and call_name(node) in ("check_equal", "check_close") and len(node.args) >= 2 \
-                and isinstance(node.args[0], ast.Call) and call_name(node.args[0]) == fn.name:
+        if isinstance(node, ast.Call) and call_name(node) in ASSERT_HELPERS and len(node.args) >= 2:
+            tested = assertion_call(unit, node)
+            if tested is None or call_name(tested) != fn.name:
+                continue
             try:
                 v = ast.literal_eval(node.args[1])
             except Exception:
@@ -4642,23 +4871,37 @@ def literal_types(unit, fn):
 
 
 def spec_template(fn, pad, unit=None):
-    """Готовая спецификация для вставки под def."""
+    """Готовая спецификация для вставки под def - в том же стиле, что остальные спецификации файла (наши русские
+    подписи, подписи лектора или разделы numpydoc, как вставляет Spyder)."""
     params = [p for p in params_of(fn) if p != "self"]
     by_call, by_test = literal_types(unit, fn)
-    types = ", ".join(by_call[i] or guess_param_type(fn, p) for i, p in enumerate(params))
+    kinds = [by_call[i] or guess_param_type(fn, p) for i, p in enumerate(params)]
+    types = ", ".join(kinds)
     ret = guess_result_type(fn)
     if by_test and ret in ("?", "...", "", None):
         ret = by_test
     effects = side_effects(fn)
-    lines = [f'{pad}"""', f"{pad}(что делает функция - одной строкой)", "",
-             f"{pad}Сигнатура: {fn.name}: {types} -> {ret}".replace(":  ->", ": ->")]
-    for p in params:
-        lines.append(f"{pad}Параметр {p}: ...")
+    style = spec_style(unit) if unit is not None else "ru"
+    L = LABELS[style]
     result = "..."
     if returns_none_somewhere(fn):
         result = "...; None, если ..."
-    lines += [f"{pad}Результат: {result}", f"{pad}Предусловие: ...",
-              f"{pad}Побочные эффекты: {', '.join(effects) if effects else 'нет'}", f'{pad}"""']
+    side = effects_text(effects, style) if effects else L["none"]
+    if style == "numpy":
+        lines = [f'{pad}"""', f"{pad}(что делает функция - одной строкой)", ""]
+        if params:
+            lines += [f"{pad}Parameters", f"{pad}----------"]
+            for p, t in zip(params, kinds):
+                lines += [f"{pad}{p} : {t if t != '?' else '...'}", f"{pad}    ..."]
+            lines.append("")
+        lines += [f"{pad}Returns", f"{pad}-------", f"{pad}{ret if ret not in ('?', None, '') else '...'}",
+                  f"{pad}    {result}", "", f"{pad}Vorbedingung: ...", f"{pad}Seiteneffekte: {side}", f'{pad}"""']
+        return lines
+    lines = [f'{pad}"""', f"{pad}(что делает функция - одной строкой)", "",
+             f"{pad}{L['sig']}: {fn.name}: {types} -> {ret}".replace(":  ->", ": ->")]
+    for p in params:
+        lines.append(f"{pad}{L['param']} {p}: ...")
+    lines += [f"{pad}{L['result']}: {result}", f"{pad}{L['pre']}: ...", f"{pad}{L['side']}: {side}", f'{pad}"""']
     return lines
 
 
@@ -4711,28 +4954,63 @@ def check_specs(unit):
                 "Пункты спецификации называют одинаково во всех функциях - так их и читает преподаватель.",
                 kind="speclabel", key=f"speclabel:{fn.name}:{field}", before=text.strip(),
                 after=text.strip().replace(word, right, 1))
-        missing = []
+        style = "numpy" if spec["style"] == "numpy" else spec_style(unit)
+        L = LABELS[style]
+        holders = [ln for ln in range(doc_node.lineno, (getattr(doc_node, "end_lineno", None) or doc_node.lineno) + 1)
+                   if SPYDER_PLACEHOLDERS.search(source_line(unit.file, ln))]
+        if holders:
+            words = sorted({w for ln in holders for w in ("DESCRIPTION", "TYPE") if w in source_line(unit.file, ln)})
+            add(6, "!", unit.file, holders[0], f"в спецификации {fn.name} остались заготовки Spyder: "
+                f"{' и '.join(words)} ({plural(len(holders), 'строка', 'строки', 'строк')} "
+                f"{', '.join(map(str, holders[:4]))})",
+                ["Spyder вставил шаблон, а текст не дописан. Вместо DESCRIPTION напиши словами, что это за значение; "
+                 "вместо TYPE - тип (int, float, str, list, dict ...)."],
+                "Незаполненный шаблон - не спецификация: преподаватель засчитывает только описанное.", kind="specholder",
+                key=f"specholder:{fn.name}", span=text_span(unit.file, holders[0], words[0]))
+        missing = []        # (что не хватает, [строки-заготовки])
         if not spec["desc"]:
-            missing.append(("описания", f"{pad}(что делает функция - одной строкой)"))
-        if spec["sig"] is None:
+            missing.append(("описания", ["(что делает функция - одной строкой)"]))
+        if spec["sig"] is None and not fully_annotated(fn) and style != "numpy":
             types = ", ".join(guess_param_type(fn, p) for p in params)
-            missing.append(("строки «Сигнатура»", f"{pad}Сигнатура: {fn.name}: {types} -> {guess_result_type(fn)}"))
-        for p in params:
-            if p not in spec["params"]:
-                missing.append((f"«Параметр {p}»", f"{pad}Параметр {p}: ..."))
+            missing.append((f"строки «{L['sig']}»", [f"{L['sig']}: {fn.name}: {types} -> {guess_result_type(fn)}"]))
+        lost = [p for p in params if p not in spec["params"]]
+        if lost and style == "numpy":
+            lines = [] if spec["params"] else ["Parameters", "----------"]
+            for p in lost:
+                t = guess_param_type(fn, p)
+                lines += [f"{p} : {t if t != '?' else '...'}", "    ..."]
+            missing.append((f"{', '.join(lost)} в разделе Parameters" if spec["params"] else "раздела Parameters",
+                            lines))
+        else:
+            for p in lost:
+                missing.append((f"«{L['param']} {p}»", [f"{L['param']} {p}: ..."]))
         if spec["result"] is None:
-            missing.append(("строки «Результат»", f"{pad}Результат: ..."))
+            if style == "numpy":
+                ret = guess_result_type(fn)
+                missing.append(("раздела Returns", ["Returns", "-------", ret if ret not in ("?", None, "") else "...",
+                                                    "    ..."]))
+            else:
+                missing.append((f"строки «{L['result']}»", [f"{L['result']}: ..."]))
         if spec["pre"] is None:
-            missing.append(("строки «Предусловие»", f"{pad}Предусловие: ... (или «нет»)"))
+            missing.append((f"строки «{L['pre']}»", [f"{L['pre']}: ... (или «{L['none'].lower()}»)"]))
         if spec["side"] is None:
             effects = side_effects(fn)
-            missing.append(("строки «Побочные эффекты»", f"{pad}Побочные эффекты: {', '.join(effects) if effects else 'нет'}"))
+            missing.append((f"строки «{L['side']}»", [f"{L['side']}: {effects_text(effects, style) if effects else L['none']}"]))
         if missing:
             names = ", ".join(m[0] for m in missing)
             add(6, "!", unit.file, doc_node.lineno, f"в спецификации {fn.name} нет {names}",
-                ["Допиши в docstring (перед закрывающими \"\"\"):"] + ["    " + m[1].strip() for m in missing],
-                "Полная спецификация: описание, сигнатура, каждый параметр, результат, предусловие, побочные эффекты.",
+                ["Допиши в docstring (перед закрывающими \"\"\"):"] + ["    " + x for m in missing for x in m[1]],
+                f"Полная спецификация: описание, {'сигнатура (типы в def), ' if style == 'numpy' else 'сигнатура, '}"
+                "каждый параметр, результат, предусловие, побочные эффекты.",
                 kind="specfields", key=f"specfields:{fn.name}")
+        for p, t in spec.get("ptypes", {}).items():
+            arg = next((a for a in fn.args.args if a.arg == p and a.annotation is not None), None)
+            have = annotation_text(arg.annotation) if arg is not None else None
+            if have and t and t.upper() != "TYPE" and t.replace(" ", "") != have.replace(" ", ""):
+                add(7, "!", unit.file, doc_node.lineno, f"в def {fn.name} у {p} тип {have}, а в docstring - {t}",
+                    ["Спецификация должна точно описывать код: напиши один и тот же тип в обоих местах."],
+                    "Это «Konsistenz von Spezifikation und Implementierung» с лекции 19.12.", kind="spectype",
+                    key=f"spectype:{fn.name}:{p}")
         extra = [p for p in spec["params"] if p not in params]
         if extra:
             add(6, "!", unit.file, doc_node.lineno, f"в спецификации {fn.name} описан параметр {extra[0]}, а в def его нет",
@@ -4748,16 +5026,17 @@ def check_specs(unit):
                                (r.value is None or (isinstance(r.value, ast.Constant) and r.value.value is None))),
                               fn.end_lineno)
             add(6, "!", unit.file, doc_node.lineno, f"{fn.name} иногда возвращает None (строка {where_none}), а в "
-                "«Результат» об этом ни слова", ["Допиши в «Результат», когда будет None, например: «...; None, если "
-                                                  "список пустой»."],
+                f"«{L['result']}» об этом ни слова", [f"Допиши в «{L['result']}», когда будет None, например: «...; "
+                                                       "None, если список пустой»."],
                 "На PL4 это проверяют: спецификация должна описывать и неправильные данные.", kind="specnone",
                 key=f"specnone:{fn.name}")
         effects = side_effects(fn)
         side = (spec["side"] or "").lower()
         if spec["side"] is not None and effects and re.match(r"^\s*(нет|keine?|none|-)\s*\.?\s*$", side):
-            add(6, "!", unit.file, doc_node.lineno, f"в спецификации {fn.name} «побочных эффектов нет», а функция "
-                f"{', '.join(effects)}", [f"Напиши в «Побочные эффекты», что функция делает кроме return: "
-                                         f"{', '.join(effects)}."], kind="specside", key=f"specside:{fn.name}")
+            add(6, "!", unit.file, doc_node.lineno, f"в спецификации {fn.name} «{L['side']}: {spec['side'].strip()}», а "
+                f"функция {', '.join(effects)}", [f"Напиши в «{L['side']}», что функция делает кроме return: "
+                                                  f"{effects_text(effects, style)}."], kind="specside",
+                key=f"specside:{fn.name}")
         if fn.returns is None and not any(a.annotation is not None for a in fn.args.args if a.arg != "self"):
             line = source_line(unit.file, fn.lineno)
             types = split_types(spec["sig"].split("->")[0].split(":", 1)[-1]) if spec["sig"] and ":" in spec["sig"] \
@@ -4823,7 +5102,8 @@ def check_signature_line(unit, fn, spec, params, doc_node):
             kind="sigret", key=f"sigret:{fn.name}")
 
 
-CHECK_NAMES = ("check_equal", "check_close", "check", "assert_equal", "check_true", "check_false", "check_none")
+CHECK_NAMES = ("check_equal", "check_close", "check", "assert_equal", "check_true", "check_false", "check_none",
+               "annahme_gleich")
 
 
 def test_functions(unit):
@@ -4835,10 +5115,11 @@ def check_test_structure(unit):
     """Тесты: на каждую функцию, каждый вызывается, каждый что-то проверяет; функция тестируема."""
     tests = test_functions(unit)
     funcs = [n for n in unit.tree.body if isinstance(n, ast.FunctionDef) and not is_helper(n.name)]
+    helper = "annahme_gleich" if helper_style(unit) == "annahme" else "check_equal"
     if not tests:
         if funcs and spec_mode(unit) and any(w in (unit.cell or "").lower() for w in ("тест", "test")):
-            add(6, "!", unit.file, funcs[0].lineno, "тестов нет", ["Напиши функцию test_<имя> с проверками "
-                                                                   "check_equal(...) и вызови её."], kind="notests")
+            add(6, "!", unit.file, funcs[0].lineno, "тестов нет", [f"Напиши функцию test_<имя> с проверками "
+                                                                   f"{helper}(...) и вызови её."], kind="notests")
         return
     tested = set()
     for t in tests:
@@ -4851,11 +5132,16 @@ def check_test_structure(unit):
             pad = ""
             params = [p for p in params_of(fn) if p != "self"]
             args = ", ".join("..." for _ in params)
+            if helper == "annahme_gleich":      # как писал лектор 19.12: Testfall, erg = ..., annahme_gleich
+                body = []
+                for k, label in enumerate(("обычный случай", "граница", "неправильные данные"), 1):
+                    body += [f"        #Testfall {k} - {label}", f"        erg = {name}({args})",
+                             f"        annahme_gleich(erg, ..., \" TF{k}: ... -> ...\")"]
+            else:
+                body = [f"        check_equal({name}({args}), ..., \"{label}\")"
+                        for label in ("обычный случай", "граница", "неправильные данные")]
             add(6, "!", unit.file, fn.lineno, f"для функции {name} нет теста",
-                ["Допиши тест-функцию и вызови её (или добавь в run_all_tests):", f"    def test_{name}():",
-                 f"        check_equal({name}({args}), ..., \"обычный случай\")",
-                 f"        check_equal({name}({args}), ..., \"граница\")",
-                 f"        check_equal({name}({args}), ..., \"неправильные данные\")"],
+                ["Допиши тест-функцию и вызови её (или добавь в run_all_tests):", f"    def test_{name}():"] + body,
                 "На PL4 тесты на каждую функцию - часть задания.", kind="untested", key=f"untested:{name}",
                 span=text_span(unit.file, fn.lineno, name))
     runner = unit.funcs.get("run_all_tests")
@@ -4869,18 +5155,22 @@ def check_test_structure(unit):
                 [f"Допиши вызов {where_add}:", f"    {'    ' if runner else ''}{t.name}()"], kind="testnotcalled",
                 key=f"testnotcalled:{t.name}", span=text_span(unit.file, t.lineno, t.name))
         has_check = any(isinstance(n, ast.Assert) or (isinstance(n, ast.Call) and call_name(n).startswith(
-            ("check", "assert"))) for n in ast.walk(t))
+            ("check", "assert", "annahme"))) for n in ast.walk(t))
         if not has_check:
             add(6, "!", unit.file, t.lineno, f"тест {t.name} ничего не проверяет",
-                ["Тест сравнивает то, что вернула функция, с тем, что должно быть, - через check_equal(...) или "
+                [f"Тест сравнивает то, что вернула функция, с тем, что должно быть, - через {helper}(...) или "
                  "assert. Просто вызвать функцию или напечатать результат - не тест."], kind="emptytest",
                 key=f"emptytest:{t.name}", span=text_span(unit.file, t.lineno, t.name))
-        for c in [n for n in ast.walk(t) if isinstance(n, ast.Call) and call_name(n) in ("check_equal", "check_close")]:
-            if len(c.args) >= 2 and is_literal(c.args[0]) and isinstance(c.args[1], ast.Call):
+        for c in [n for n in ast.walk(t) if isinstance(n, ast.Call) and call_name(n) in ASSERT_HELPERS]:
+            if len(c.args) >= 2 and is_literal(c.args[0]) and \
+                    (isinstance(c.args[1], ast.Call) or (isinstance(c.args[1], ast.Name) and
+                                                         call_assigned_before(unit, c, c.args[1].id) is not None)):
                 line = source_line(unit.file, c.lineno)
                 a, b = segment(unit, c.args[0]), segment(unit, c.args[1])
-                add(7, "!", unit.file, c.lineno, "в check_equal перепутан порядок: сначала то, что вернула функция, "
-                    "потом ожидаемое", ["Иначе сообщение об ошибке перепутает «ожидалось» и «получено»."],
+                first = "ist" if call_name(c) == "annahme_gleich" else "то, что вернула функция"
+                then = "soll" if call_name(c) == "annahme_gleich" else "ожидаемое"
+                add(7, "!", unit.file, c.lineno, f"в {call_name(c)} перепутан порядок: сначала {first}, потом {then}",
+                    ["Иначе сообщение об ошибке перепутает «ожидалось» и «получено»."],
                     kind="argorder", key=f"argorder:{c.lineno}", node=c.args[0], before=line.strip(),
                     after=line.strip().replace(f"{a}, {b}", f"{b}, {a}", 1))
     if runner and "run_all_tests" not in top_calls:
@@ -5157,6 +5447,14 @@ def hint_for(etype, emsg, default=None, unit=None, line=None):
             re.match(r"\s*for\s+\w+\s*,\s*\w+\s+in\s", source_line(unit.file, line) or "")):
         return ("в for два имени, а каждый элемент - одно значение. Цикл по словарю даёт только ключ (номер); ключ и "
                 "запись вместе даёт словарь.items(): for number, room in rooms.items()")
+    if etype == "TypeError" and "is not JSON serializable" in emsg:
+        return ("json.dump умеет только dict, list, str, int, float, bool и None: set сохраняй как list(...), а после "
+                "загрузки снова делай set(...)")
+    if etype == "JSONDecodeError" and unit is not None and line and "json.load" in (source_line(unit.file, line) or ""):
+        return "файл данных пустой или испорчен - в нём не JSON: загрузку оберни в try и лови json.JSONDecodeError"
+    if etype == "KeyError" and re.fullmatch(r"\d+", emsg.strip()) and uses_json():
+        return ("ключа-числа нет: после json.load ключи словаря - строки (\"1001\", а не 1001). Сразу после загрузки: "
+                "data = {int(k): v for k, v in data.items()}")
     if etype == "NameError" and "'requests'" in emsg:
         return "в этой ячейке нет import requests - каждая ячейка работает сама по себе"
     if etype in NET_ERRORS and etype != "JSONDecodeError" and inside_try(unit, line):
@@ -5445,10 +5743,11 @@ CELL_CRASH = {}                 # ячейка -> (ошибка, строка): 
 def none_case(unit, test_line):
     """Строка теста check_equal(f(args), None, ...): f падает, а тест ждёт None -> (f, [условия]) или None."""
     for node in ast.walk(unit.tree):
-        if not (isinstance(node, ast.Call) and getattr(node, "lineno", 0) == test_line and
-                call_name(node) in ("check_equal", "check_close") and len(node.args) >= 2):
+        if not (isinstance(node, ast.Call) and call_name(node) in ASSERT_HELPERS and len(node.args) >= 2):
             continue
-        call, expected = node.args[0], node.args[1]
+        call, expected = assertion_call(unit, node), node.args[1]
+        if getattr(node, "lineno", 0) != test_line and getattr(call, "lineno", 0) != test_line:
+            continue                    # упало в erg = f(...) строкой выше annahme_gleich(erg, None, ...) - тоже наш
         if not (isinstance(expected, ast.Constant) and expected.value is None and isinstance(call, ast.Call) and
                 isinstance(call.func, ast.Name) and call.func.id in unit.funcs):
             continue
@@ -5481,6 +5780,9 @@ def run_tests(unit, sandbox, tests, mutant=None):
         ns["check_equal"] = rec.equal(ns["check_equal"])
     if "check_close" in ns:
         ns["check_close"] = rec.close(ns["check_close"])
+    if "annahme_gleich" in ns:                  # лектор 19.12: annahme_gleich(ist, soll, msg); с допуском - если в
+        tolerant = "abs(" in segment(unit, unit.funcs["annahme_gleich"]) if "annahme_gleich" in unit.funcs else False
+        ns["annahme_gleich"] = (rec.close if tolerant else rec.equal)(ns["annahme_gleich"])   # ней abs(ist-soll)
     outcome = []
     for t in tests:
         if t.name not in ns:
@@ -5519,7 +5821,8 @@ def check_helpers(unit, sandbox):
     if ns is None:
         return
     for name, good, bad in (("check_equal", (5, 5, "x"), (5, 6, "x")), ("check_close", (0.1 + 0.2, 0.3, "x"),
-                                                                        (None, 1.0, "x"))):
+                                                                        (None, 1.0, "x")),
+                            ("annahme_gleich", (5, 5, "x"), (5, 6, "x"))):
         if name not in ns or not callable(ns[name]):
             continue
         fn = unit.funcs.get(name)
@@ -5538,12 +5841,16 @@ def check_helpers(unit, sandbox):
         o1, o2 = r1["out"].lower(), r2["out"].lower()
         fail_words = ("ошиб", "fail", "fehler", "falsch", "не прош", "неверн", "error", "не совпад")
         if o1 == o2 or not any(w in o2 for w in fail_words) or any(w in o1 for w in fail_words):
+            sample = (["Образец с лекции 19.12:", "    def annahme_gleich(ist, soll, msg):", "        if ist == soll:",
+                       "            print(\"Test ok: \", msg)", "        else:",
+                       "            print(\"Fail: \", msg, \"erwartet: \", soll, \" bekommen \", ist)"]
+                      if name == "annahme_gleich" else
+                      ["Образец с лекции 13:", "    def check_equal(actual, expected, name):",
+                       "        if actual == expected:", "            print(\"Тест пройден:\", name)", "        else:",
+                       "            print(f\"ОШИБКА в {name}: ожидалось {expected}, получено {actual}\")"])
             add(3, "✗", unit.file, line, f"твоя {name} не отличает верный результат от неверного",
                 [f"{name}({good[0]!r}, {good[1]!r}) пишет «{r1['out'].strip()[:40]}», а {name}({bad[0]!r}, {bad[1]!r}) "
-                 f"- «{r2['out'].strip()[:40]}». Образец с лекции 13:",
-                 "    def check_equal(actual, expected, name):", "        if actual == expected:",
-                 "            print(\"Тест пройден:\", name)", "        else:",
-                 "            print(f\"ОШИБКА в {name}: ожидалось {expected}, получено {actual}\")"],
+                 f"- «{r2['out'].strip()[:40]}». " + sample[0]] + sample[1:],
                 "С такой проверкой тесты «проходят» всегда.", kind="helper", key=f"helper:{name}:{unit.cell}")
 
 
@@ -5583,13 +5890,21 @@ def check_tests_runtime(unit, sandbox):
             fix.append("Либо ошибка в функции (исправь её), либо в тесте неверное ожидание - пересчитай вручную по "
                        "спецификации.")
         else:
-            title = f"тест {short_repr(x['name'], 40) if x['name'] else t.name} не прошёл: получено {short_repr(a)}, " \
+            shown = (f"«{x['name'].strip()[:40]}»" if isinstance(x["name"], str) else short_repr(x["name"], 40)) \
+                if x["name"] else t.name
+            title = f"тест {shown} не прошёл: получено {short_repr(a)}, " \
                     f"ожидалось {short_repr(e)}"
             if isinstance(a, float) and isinstance(e, (int, float)) and not isinstance(e, bool) and \
                     abs(a - e) < 0.0001:
-                fix.append("Числа почти равны: дробные числа в компьютере неточные (0.1 + 0.2 = 0.30000000000000004). "
-                           "Для дробных пиши check_close вместо check_equal.")
                 line = source_line(unit.file, x["line"])
+                if "annahme_gleich" in line:
+                    fix.append("Числа почти равны: дробные числа в компьютере неточные (0.1 + 0.2 = "
+                               "0.30000000000000004). Сравнивай с допуском, как в комментарии лектора на слайде 97 - "
+                               "в annahme_gleich вместо if ist == soll:")
+                    fix.append("    if abs(ist - soll) < 0.000001:")
+                else:
+                    fix.append("Числа почти равны: дробные числа в компьютере неточные (0.1 + 0.2 = "
+                               "0.30000000000000004). Для дробных пиши check_close вместо check_equal.")
                 if "check_equal" in line:
                     add(3, "✗", unit.file, x["line"], title, fix, kind="testfloat", key=f"testfail:{x['line']}",
                         span=text_span(unit.file, x["line"], "check_equal"), before=line.strip(),
@@ -5603,8 +5918,9 @@ def check_tests_runtime(unit, sandbox):
             else:
                 fix.append("Это либо ошибка в функции (тогда исправь функцию), либо в тесте неверное ожидаемое значение "
                            "(пересчитай вручную по спецификации).")
+        word = "annahme" if "annahme" in source_line(unit.file, x["line"]) else "check"
         add(3, "!", unit.file, x["line"], title, fix, "Тест для того и нужен, чтобы находить такие места.",
-            kind="testfail", key=f"testfail:{x['line']}", span=text_span(unit.file, x["line"], "check"))
+            kind="testfail", key=f"testfail:{x['line']}", span=text_span(unit.file, x["line"], word))
     for t, e in crashed[:4]:
         etype, emsg, line, func, _ = e
         fix = [cap(hint_for(etype, emsg, "Посмотри строку, где упало, и переменные в ней.", unit, line)) + ".",
@@ -5848,6 +6164,14 @@ def check_mutants(unit, sandbox, tests, outcome):
                 caught += 1
             else:
                 survivors.append((fn, mutant, node, before, after, consts))
+    found = []                  # подмена без входа, на котором она отвечает иначе, - почти всегда равносильна
+    for fn, mutant, node, before, after, consts in survivors:      # (x < 0 и x <= 0 в betrag: -0.0 == 0.0):
+        suggestion = distinguish(unit, sandbox, tests, fn, mutant, consts)        # такой тест не написать - молчим
+        if suggestion is None:
+            total -= 1
+        else:
+            found.append((fn, mutant, node, before, after, consts, suggestion))
+    survivors = found
     if not total:
         return
     label = f"{quoted(unit.cell)}: " if unit.cell else ""
@@ -5862,16 +6186,15 @@ def check_mutants(unit, sandbox, tests, outcome):
         NOTES.append(f"(Проверку силы тестов я остановил через {MUTANT_SECONDS} секунд - функций много.)")
     shown = set()
     offered = {}
-    for fn, mutant, node, before, after, consts in survivors:
+    for fn, mutant, node, before, after, consts, suggestion in survivors:
         line = node.lineno
         if (fn.name, line) in shown or len(shown) >= 5:
             continue
-        suggestion = distinguish(unit, sandbox, tests, fn, mutant, consts)
         fix = []
         if suggestion:
             args, value = suggestion
             shown_args = ", ".join(repr(a) for a in args)
-            check = f"check_equal({fn.name}({shown_args}), {short_repr(value, 80)}"
+            check = f"{fn.name}({shown_args}) -> {short_repr(value, 80)}"
             if check in offered:
                 offered[check]["title"] += f" (и в строке {line})"
                 shown.add((fn.name, line))
@@ -5880,7 +6203,8 @@ def check_mutants(unit, sandbox, tests, outcome):
             label = f"граница {shown_args}" if boundary else f"случай {shown_args}"
             fix += [f"Добавь в тест такую проверку ({short_repr(value)} - это ответ твоей функции сейчас; сверь его "
                     "со спецификацией):",
-                    f"    {check}, \"{label}\")"]
+                    "    " + test_check_line(unit, f"{fn.name}({shown_args})", short_repr(value, 80), label,
+                                             shown_args)]
         else:
             fix.append(f"Добавь тест, где «{before}» и «{after}» дают разный ответ - обычно это вход ровно на границе "
                        "(равенство).")
@@ -5920,9 +6244,10 @@ def check_negative_tests(unit, sandbox, tests):
         expects_none = False
         for t in tests:
             for c in ast.walk(t):
-                if isinstance(c, ast.Call) and call_name(c) in ("check_equal", "check_close") and len(c.args) >= 2 and \
+                if isinstance(c, ast.Call) and call_name(c) in ASSERT_HELPERS and len(c.args) >= 2 and \
                         isinstance(c.args[1], ast.Constant) and c.args[1].value is None and \
-                        any(isinstance(x, ast.Call) and call_name(x) == fn.name for x in ast.walk(c.args[0])):
+                        any(isinstance(x, ast.Call) and call_name(x) == fn.name
+                            for x in ast.walk(assertion_call(unit, c) or c.args[0])):
                     expects_none = True
             for a in ast.walk(t):
                 if isinstance(a, ast.Assert) and "None" in unparse(a.test) and fn.name in unparse(a.test):
@@ -5943,10 +6268,9 @@ def check_negative_tests(unit, sandbox, tests):
                 if example:
                     break
         fix = [f"{fn.name} возвращает None на неправильных данных - добавь негативный тест:"]
-        if example is not None:
-            fix.append(f"    check_equal({fn.name}({', '.join(repr(a) for a in example)}), None, \"неправильные данные\")")
-        else:
-            fix.append(f"    check_equal({fn.name}(...), None, \"неправильные данные\")")
+        shown_args = ", ".join(repr(a) for a in example) if example is not None else "..."
+        fix.append("    " + test_check_line(unit, f"{fn.name}({shown_args})", "None", "неправильные данные",
+                                            shown_args))
         add(6, "!", unit.file, fn.lineno, f"нет негативного теста для {fn.name}: случай с None никто не проверяет", fix,
             "Негативный тест - неправильный вход и ожидаемый None (лекция 14). На PL4 его ждут.", kind="negtest",
             key=f"negtest:{fn.name}", span=text_span(unit.file, fn.lineno, fn.name))
@@ -6531,6 +6855,25 @@ def attribute_hint(emsg):
     return title, fix
 
 
+def uses_json(ctx=None):
+    """Программа сохраняет данные через json (лекция 19.12: «Persistenz mit JSON»), а не pickle."""
+    units = [ctx["prog"]] + list(ctx["mods"].values()) if ctx else []
+    texts = [u.source for u in units if getattr(u, "source", None)] or ["\n".join(v) for v in SOURCES.values()]
+    return any(re.search(r"\bjson\.(load|dump)", t) for t in texts)
+
+
+def load_try_lines(json_mode):
+    """Устойчивая загрузка: нет файла - пустые данные, испорчен - сообщение и пустые данные."""
+    if json_mode:
+        return ["    try:", "        with open(filename, \"r\", encoding=\"utf-8\") as f:",
+                "            data = json.load(f)", "    except FileNotFoundError:", "        return {}",
+                "    except json.JSONDecodeError:", "        print(\"Datei beschädigt, starte mit leeren Daten\")",
+                "        return {}"]
+    return ["    try:", "        with open(filename, \"rb\") as f:", "            data = pickle.load(f)",
+            "    except FileNotFoundError:", "        return {}", "    except Exception:",
+            "        print(\"Datei beschädigt, starte mit leeren Daten\")", "        return {}"]
+
+
 def runtime_finding(ctx, scenario, err, tmp):
     last = err.splitlines()[-1]
     etype, _, emsg = last.partition(": ")
@@ -6549,14 +6892,11 @@ def runtime_finding(ctx, scenario, err, tmp):
     title, fix = f"программа падает: {short}", []
     why = (f"Проверка сама прошла {scenario} - и программа упала в этой строке. Python пишет: {last}"
            if scenario.startswith("пункт") else f"Запуск-проверка ({scenario}): программа упала здесь. Python пишет: {last}")
-    if short == "UnpicklingError" or (short == "EOFError" and "Ran out of input" in emsg) or \
+    if short in ("UnpicklingError", "JSONDecodeError") or (short == "EOFError" and "Ran out of input" in emsg) or \
             (short in ("UnicodeDecodeError", "ValueError", "KeyError", "IndexError", "TypeError")
              and "load" in func.lower()):
         title = "загрузка падает на испорченном или пустом файле данных"
-        fix = ["Оберни загрузку в try и лови любую ошибку файла (Exception):", "    try:",
-               "        with open(filename, \"rb\") as f:", "            data = pickle.load(f)",
-               "    except FileNotFoundError:", "        return {}", "    except Exception:",
-               "        print(\"Datei beschädigt, starte mit leeren Daten\")", "        return {}"]
+        fix = ["Оберни загрузку в try и лови любую ошибку файла (Exception):"] + load_try_lines(uses_json(ctx))
     elif short == "FileNotFoundError":
         title = "при первом запуске файла данных ещё нет - и программа падает"
         fix = ["Загрузку оберни в try и на FileNotFoundError верни пустые данные:", "    except FileNotFoundError:",
@@ -6571,6 +6911,14 @@ def runtime_finding(ctx, scenario, err, tmp):
                "функции, чей результат используется в этой строке."]
     elif short == "AttributeError":
         title, fix = attribute_hint(emsg)
+    elif short == "TypeError" and "JSON serializable" in emsg:
+        title = "json.dump не умеет сохранять такие данные"
+        fix = [cap(hint_for(etype, emsg)) + ".", f"Python пишет: {emsg}"]
+    elif short == "KeyError" and re.fullmatch(r"\d+", emsg.strip()) and uses_json(ctx):
+        title = f"нет ключа {emsg.strip()}: после json.load ключи-номера - строки"
+        fix = ["JSON хранит ключи словаря только строками: после перезапуска запись лежит под "
+               f"\"{emsg.strip()}\", а ищут {emsg.strip()}. Сразу после json.load верни ключам int:",
+               "    data = {int(k): v for k, v in data.items()}"]
     elif short == "TypeError" and ("positional argument" in emsg or "takes" in emsg):
         title = "функцию вызвали не с тем числом значений"
         fix = [f"Python пишет: {emsg}. Сравни вызов со строкой def этой функции и передай все значения по порядку."]
@@ -7068,6 +7416,10 @@ def walk_menu(ctx):
                     else:
                         add(3, "✗", prog.file, 0, f"после перезапуска запись пропала: в пункте «{shows[0]['label']}» "
                             f"нет «{baseline[0]}», добавленного в пункте «{adds[0]['label']}»",
+                            (["Сохраняешь в JSON: после загрузки ключи-номера стали строками (\"1001\" вместо 1001), "
+                              "поэтому запись не находится. Сразу после json.load верни ключам int:",
+                              "    data = {int(k): v for k, v in data.items()}"] if uses_json(ctx) and json_int_keys(ctx) is not None
+                             else []) +
                             ["Проверь по цепочке: после изменения вызывается save? load в конце возвращает прочитанное "
                              "(return data)? проверка данных (data_ok) принимает то, что ты сам сохранил?"],
                             "Лектор так и проверяет: добавляет запись, закрывает программу, открывает снова.",
@@ -7250,6 +7602,7 @@ def static_checks(unit, ctx):
     safely(check_text_fields, unit)
     safely(check_key_as_record, unit)
     safely(check_dict_unpack, unit)
+    safely(check_json_keys, unit, ctx)
     safely(check_unused_params, unit)
     safely(check_guard_and, unit)
     safely(check_eq_contradiction, unit)
