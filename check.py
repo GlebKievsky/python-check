@@ -28,7 +28,7 @@ JOURNAL = None   # журнал времени (check_журнал.txt): None - 
 import ast, builtins, contextlib, copy, difflib, importlib, importlib.machinery, importlib.util, io, json, keyword, os
 import re, shutil, subprocess, sys, tempfile, textwrap, time, tokenize, traceback, types
 
-VERSION = "20.12.2026-6"
+VERSION = "21.12.2026-1"
 SELF_NAMES = {"check.py", "check_pl3.py", "check_pl4.py"}
 TEMPLATE_FILES = {"veranstaltungsverwaltung.py", "studierendenverwaltung.py", "hausverwaltung.py", "mastermind.py",
                   "bruchrechner.py", "events_lib.py", "students_lib.py", "rent_lib.py"}
@@ -2417,6 +2417,17 @@ def check_returns(unit, ctx):
                      "Допиши последней строкой функции:", f"    {pad}return {loaded[0]}"],
                     "Первый запуск (файла ещё нет) пройдёт, а второй упадёт: в переменной окажется None. Так было в МК2.",
                     kind="noreturn", key=f"noreturn:{fn.name}")
+            elif isinstance(fn.body[-1], ast.Expr) and isinstance(fn.body[-1].value, ast.Call) and \
+                    call_name(fn.body[-1].value) == "print" and len(fn.body[-1].value.args) == 1 and \
+                    not fn.body[-1].value.keywords:
+                last = fn.body[-1]               # print(data[0]["rate"]) в конце: печатает, а должна отдать
+                line = source_line(file, last.lineno)
+                shown = segment(unit, last.value.args[0]) or unparse(last.value.args[0])
+                add(2, "✗", file, last.lineno, f"{fn.name} печатает ответ, а не возвращает его",
+                    [f"print показывает значение на экране, а тот, кто вызвал {fn.name}, получает None. Отдай "
+                     "значение через return:"],
+                    "Результат функции используют дальше - там окажется None.", kind="noreturn",
+                    key=f"noreturn:{fn.name}", node=last.value, before=line.strip(), after=f"return {shown}")
             else:
                 if guess_name == "результат":
                     tip = ["Если ни один return не сработал (например, список пустой), функция дойдёт до конца и "
@@ -2985,12 +2996,19 @@ def check_data_names(ctx):
 def check_keys(ctx):
     units = [u for u in [ctx["prog"]] + list(ctx["mods"].values()) if u.tree is not None]
     record_keys, created, records = set(), set(), set()
+    from_site = set()               # data = answer.json() / json.load(f): поля задаёт сайт или файл, а не программа
+    for u in units:
+        for node in ast.walk(u.tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and \
+                    call_name(node.value).split(".")[-1] in ("json", "load", "loads") and \
+                    (call_name(node.value).endswith(".json") or call_name(node.value).startswith("json.")):
+                from_site |= {t.id for t in node.targets if isinstance(t, ast.Name)}
     for u in units:
         for node in ast.walk(u.tree):
             if isinstance(node, ast.Dict):
                 keys = [k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
                 created |= set(keys)
-                if len(keys) >= 2:
+                if len(keys) >= 2 and not isinstance(u.parent.get(node), ast.keyword):   # params={...} - не запись
                     record_keys |= set(keys)
             elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
                 if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
@@ -3019,11 +3037,34 @@ def check_keys(ctx):
                     isinstance(node.slice.value, str)):
                 continue
             base, key = (node.value.id if isinstance(node.value, ast.Name) else segment(u, node.value)), node.slice.value
+            root = node.value
+            while isinstance(root, ast.Subscript):
+                root = root.value
+            if isinstance(root, ast.Name) and root.id in from_site:
+                continue                        # data[0]["rate"] - поле из ответа сайта
             loop = enclosing_key_loop(u, node, key, base) if isinstance(node.value, ast.Name) else None
             if loop is not None:
                 quoted_var_finding(u, node, base, key, record_var(loop, base, key))
                 continue
-            if isinstance(node.value, ast.Name) and base in records and key in record_keys:
+            items_loop = None                  # for number, item in wallet.items(): запись уже лежит в item
+            cur = u.parent.get(node)
+            while cur is not None and items_loop is None:
+                if isinstance(cur, ast.For) and isinstance(cur.target, ast.Tuple) and len(cur.target.elts) == 2 and \
+                        isinstance(cur.target.elts[1], ast.Name) and isinstance(cur.iter, ast.Call) and \
+                        isinstance(cur.iter.func, ast.Attribute) and cur.iter.func.attr == "items" and \
+                        isinstance(cur.iter.func.value, ast.Name) and cur.iter.func.value.id == base:
+                    items_loop = cur
+                cur = u.parent.get(cur)
+            if isinstance(node.value, ast.Name) and base in records and key in record_keys and items_loop is not None:
+                rec = items_loop.target.elts[1].id
+                line = source_line(u.file, node.lineno)
+                fixed = re.sub(r"(?<![\w.\]])" + re.escape(base) + r"(?=\[[\"'])", rec, line)
+                add(2, "✗", u.file, node.lineno, f"{base}[\"{key}\"]: поле берут у всего словаря {base}, а не у записи",
+                    [f"{base} - словарь всех записей: его ключи - номера. Поле \"{key}\" есть у каждой записи, а "
+                     f"запись этого круга цикла уже лежит в {rec} - поле бери у неё:"],
+                    "Программа упадёт с KeyError: такого ключа среди номеров нет.", kind="recdict",
+                    key=f"recdict:{base}:{key}", node=node, before=line.strip(), after=fixed.strip())
+            elif isinstance(node.value, ast.Name) and base in records and key in record_keys:
                 one = base[:-1] if base.endswith("s") else "record"
                 add(2, "✗", u.file, node.lineno, f"{base}[\"{key}\"]: {base} - словарь ВСЕХ записей (ключи - номера), "
                     f"а \"{key}\" - поле ОДНОЙ записи",
@@ -4774,6 +4815,45 @@ def check_len_numbering(unit):
                 key=f"lennumber:{records}:{st.lineno}", node=st.value)
 
 
+def check_len_number_function(unit):
+    """next_number: return len(wallet) + 1 - тот же номер по количеству, только в своей функции (МК2-5)."""
+    for fn in functions_in(unit.tree):
+        params = params_of(fn)
+        for r in own_statements(fn):
+            if not (isinstance(r, ast.Return) and isinstance(r.value, ast.BinOp) and isinstance(r.value.op, ast.Add)):
+                continue
+            parts = [r.value.left, r.value.right]
+            ln = next((p for p in parts if isinstance(p, ast.Call) and call_name(p) == "len" and p.args and
+                       isinstance(p.args[0], ast.Name) and p.args[0].id in params), None)
+            start = next((p.value for p in parts if isinstance(p, ast.Constant) and isinstance(p.value, int)), None)
+            if ln is None or start is None:
+                continue
+            index = params.index(ln.args[0].id)
+            used = False                         # number = next_number(wallet); wallet[number] = ...
+            for a in ast.walk(unit.tree):
+                if isinstance(a, ast.Assign) and len(a.targets) == 1 and isinstance(a.targets[0], ast.Name) and \
+                        isinstance(a.value, ast.Call) and call_name(a.value) == fn.name and index < len(a.value.args) and \
+                        isinstance(a.value.args[index], ast.Name):
+                    records, name = a.value.args[index].id, a.targets[0].id
+                    scope = inside(a, unit.parent, (ast.FunctionDef,)) or unit.tree
+                    used = used or any(isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store) and
+                                       isinstance(n.value, ast.Name) and n.value.id == records and
+                                       isinstance(n.slice, ast.Name) and n.slice.id == name for n in ast.walk(scope))
+            if not used:
+                continue
+            deletes = any(isinstance(n, ast.Delete) or (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                          and n.func.attr == "pop") for n in ast.walk(unit.tree))
+            d = ln.args[0].id
+            pad = " " * r.col_offset
+            add(3, "✗" if deletes else "!", unit.file, r.lineno,
+                f"{fn.name} считает номер по количеству: len({d}) + {start}",
+                [f"После удаления номера идут с пропуском, и len({d}) + {start} даёт номер, который уже занят: "
+                 f"запись под ним затрётся. Новый номер - самый большой + 1, а для пустого {d} - {start}:",
+                 f"    {pad}if len({d}) == 0:", f"    {pad}    return {start}", f"    {pad}return max({d}) + 1"],
+                "max(словарь) - самый большой ключ, то есть самый большой номер.", kind="lennumber",
+                key=f"lennumber:{fn.name}", node=r.value)
+
+
 def record_crash_fix(unit, line_no, etype, emsg):
     """Ячейка упала на словаре записей: точная подсказка вместо общей. (заголовок, шаги, было, стало) или None."""
     node = next((n for n in ast.walk(unit.tree) if isinstance(n, ast.stmt) and getattr(n, "lineno", 0) == line_no
@@ -4866,6 +4946,42 @@ def record_crash_fix(unit, line_no, etype, emsg):
                 [f"Записи с номером {number} в словаре {records} нет. Какие номера в нём есть, покажет "
                  f"print(list({records})) - поставь его перед этой строкой и посмотри."], None, None)
     return None
+
+
+TOTAL_WORDS = re.compile(r"^\s*(всего|итого|итог|в сумме|gesamt|summe|insgesamt|total)\b", re.I)
+
+
+def check_total_in_loop(unit):
+    """СР2-3, МК2-5: строка «Всего: ...» с накопленной суммой печатается внутри цикла - после каждой записи, а
+    итог нужен один раз, после цикла."""
+    for loop in [n for n in ast.walk(unit.tree) if isinstance(n, ast.For)]:
+        if (isinstance(loop.iter, ast.Call) and call_name(loop.iter) == "range") or \
+                any(is_input_call(n) for n in ast.walk(loop)):
+            continue                    # круг = отдельный ввод (счёт за свет, лаба 15): итог после каждого - нарочно
+        accum = {n.target.id for n in ast.walk(loop) if isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name)}
+        if not accum:
+            continue
+        for st in loop.body:                           # print прямо в теле цикла, не внутри if
+            if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Call) and call_name(st.value) == "print"
+                    and st.value.args):
+                continue
+            first = st.value.args[0]
+            text = "".join(v.value for v in first.values if isinstance(v, ast.Constant) and isinstance(v.value, str)) \
+                if isinstance(first, ast.JoinedStr) else first.value if isinstance(first, ast.Constant) and \
+                isinstance(first.value, str) else ""
+            used = {n.id for a in st.value.args for n in ast.walk(a) if isinstance(n, ast.Name)} & accum
+            if not used or not TOTAL_WORDS.match(text):
+                continue
+            line = source_line(unit.file, st.lineno)
+            pad = " " * loop.col_offset
+            word = TOTAL_WORDS.match(text).group(1)
+            add(3, "✗", unit.file, st.lineno, f"строка «{word} ...» печатается внутри цикла - после каждой записи",
+                ["Итог готов только после цикла: сдвинь эту строку влево, на один уровень с for (выдели её "
+                           "и нажми Shift+Tab). Должно быть так:",
+                           "    " + source_line(unit.file, loop.lineno).rstrip(), f"    {pad}    ...",
+                           "    " + pad + line.strip()],
+                "Сейчас «итог» печатается столько раз, сколько записей, и в первых строках он ещё не полный.",
+                kind="totalloop", key=f"totalloop:{st.lineno}", node=st)
 
 
 # ============================================================== модуль 3: спецификации и устройство тестов
@@ -5449,7 +5565,8 @@ def check_test_structure(unit):
                  "число."], "Тест должен давать один и тот же результат при каждом запуске.", kind="testrandom",
                 key=f"testrandom:{fn.name}", span=text_span(unit.file, fn.lineno, fn.name))
 # ============================================================== запросы в интернет: подставной requests
-# Задачи с requests (РНО2: agify.io, zippopotam.us, frankfurter.dev) проверяются без сети и всегда одинаково:
+# Задачи с requests (РНО2: agify.io, zippopotam.us, frankfurter.dev; МК2-5: API НБУ, снимок курсов из
+# src/MK2_5/nbu_rates.py) проверяются без сети и всегда одинаково:
 # ответы этих сайтов на запросы из листа сняты с сайтов 16.12.2026 и лежат здесь. Остальные запросы уходят в
 # настоящий requests (если он установлен и есть интернет). Подстановка живёт только пока идёт проверка: потом
 # в консоли снова настоящий requests. NET["offline"] = True - «интернета нет», как на КР.
@@ -5463,6 +5580,55 @@ AGIFY = {"anna": (371297, 50), "lukas": (30184, 37), "qzxwvk": (0, None)}   # с
 GENDERIZE = {"anna": (1674217, "female", 0.99), "peter": (1352696, "male", 1.0), "lukas": (126419, "male", 0.99),
              "maria": (4097023, "female", 0.99), "qzxwvk": (0, None, 0.0)}   # сверено с сайтом 16.12.2026
 EUR_USD = {1.0: 1.0507, 20.0: 21.014}
+NBU_DAY = '21.12.2026'
+NBU = {   # курс гривны НБУ на NBU_DAY: код -> (r030, название, курс, special); снимок сайта
+    "DZD": (12, 'Алжирський динар', 0.32315, None),
+    "AUD": (36, 'Австралійський долар', 29.2465, None),
+    "BDT": (50, 'Така', 0.36289, None),
+    "CAD": (124, 'Канадський долар', 31.3204, None),
+    "CNY": (156, 'Юань Женьміньбі', 6.7448, None),
+    "CZK": (203, 'Чеська крона', 1.9776, None),
+    "DKK": (208, 'Данська крона', 6.483, None),
+    "HKD": (344, 'Гонконгівський долар', 5.7721, None),
+    "HUF": (348, 'Форинт', 0.132441, None),
+    "INR": (356, 'Індійська рупія', 0.48963, None),
+    "IDR": (360, 'Рупія', 0.0024557, None),
+    "ILS": (376, 'Новий ізраїльський шекель', 13.6262, None),
+    "JPY": (392, 'Єна', 0.2801, None),
+    "KZT": (398, 'Теньге', 0.097488, None),
+    "KRW": (410, 'Вона', 0.03358, None),
+    "LBP": (422, 'Ліванський фунт', 0.000504, None),
+    "MYR": (458, 'Малайзійський ринггіт', 10.8123, None),
+    "MXN": (484, 'Мексиканське песо', 2.2673, None),
+    "MDL": (498, 'Молдовський лей', 2.4149, None),
+    "NZD": (554, 'Новозеландський долар', 24.2146, None),
+    "NOK": (578, 'Норвезька крона', 4.5222, None),
+    "SAR": (682, 'Саудівський ріял', 12.0545, None),
+    "SGD": (702, 'Сінгапурський долар', 34.7438, None),
+    "VND": (704, 'Донг', 0.0017354, None),
+    "ZAR": (710, 'Ренд', 2.5536, None),
+    "SEK": (752, 'Шведська крона', 4.2919, None),
+    "CHF": (756, 'Швейцарський франк', 52.132, None),
+    "THB": (764, 'Бат', 1.32294, None),
+    "AED": (784, 'Дирхам ОАЕ', 12.3126, None),
+    "TND": (788, 'Туніський динар', 14.4753, None),
+    "EGP": (818, 'Єгипетський фунт', 0.8354, None),
+    "GBP": (826, 'Фунт стерлінгів', 57.8439, None),
+    "USD": (840, 'Долар США', 45.2247, 'N'),
+    "RSD": (941, 'Сербський динар', 0.41156, None),
+    "AZN": (944, 'Азербайджанський манат', 26.5854, None),
+    "RON": (946, 'Румунський лей', 9.0604, None),
+    "TRY": (949, 'Турецька ліра', 0.8796, None),
+    "XDR": (960, 'СПЗ (спеціальні права запозичення)', 60.1216, None),
+    "EUR": (978, 'Євро', 48.4643, None),
+    "GEL": (981, 'Ларі', 17.4786, None),
+    "PLN": (985, 'Злотий', 10.9089, None),
+    "XAU": (959, 'Золото', 165316.29, None),
+    "XAG": (961, 'Срібло', 1926.66, None),
+    "XPT": (962, 'Платина', 59211, None),
+    "XPD": (964, 'Паладій', 41132.58, None),
+}
+NBU_PATH = "/nbustatservice/v1/statdirectory/exchange"
 PLACES = {"10115": ("Berlin", "13.3922", "52.532", "Berlin", "BE"),
           "04109": ("Leipzig", "51.342", "14713", "Sachsen", "SN")}
 REASONS = {400: "Bad Request", 404: "Not Found", 422: "Unprocessable Entity", 429: "Too Many Requests",
@@ -5561,6 +5727,12 @@ def _known(host, path, query):
         if wanted and set(wanted) <= {"USD", "XYZ"} and amount in EUR_USD:
             return 200, url, json.dumps({"amount": amount, "base": "EUR", "date": "2024-12-02",
                                          "rates": {"USD": EUR_USD[amount]}})
+    if host in ("bank.gov.ua", "www.bank.gov.ua") and path.lower().rstrip("/") == NBU_PATH:
+        code = query.get("valcode")
+        codes = list(NBU) if code is None else [code.strip().upper()]
+        rows = [{"r030": NBU[c][0], "txt": NBU[c][1], "rate": NBU[c][2], "cc": c, "exchangedate": NBU_DAY,
+                 "special": NBU[c][3]} for c in codes if c in NBU]
+        return 200, None, json.dumps(rows, ensure_ascii=False)      # код, которого НБУ не знает, -> []
     if host == "api.zippopotam.us":
         code = path[4:] if path.startswith("/de/") else None
         if code in PLACES:
@@ -5669,6 +5841,17 @@ def net_reset():
         NET["module"].OFFLINE = False
 
 
+def fake_requests_package(folder):
+    """Подставной requests для запусков в отдельном процессе (обход меню, старт программы): пакет requests в папке
+    запуска - его import находит раньше настоящего. Ответы - те же, что при проверке ячеек; незнакомый сайт - «нет
+    связи». CHECK_OFFLINE=1 в окружении - интернета нет совсем, как на КР."""
+    pack = os.path.join(folder, "requests")
+    os.makedirs(pack, exist_ok=True)
+    with open(os.path.join(pack, "__init__.py"), "w", encoding="utf-8") as f:
+        f.write(NET_SOURCE + "\nimport os as _os\nOFFLINE = _os.environ.get(\"CHECK_OFFLINE\") == \"1\"\n"
+                "sys.modules[\"requests.exceptions\"] = exceptions\n")
+
+
 def uses_requests(units):
     return any(u.tree is not None and any(
         (isinstance(n, ast.Import) and any(a.name.split(".")[0] == "requests" for a in n.names)) or
@@ -5710,6 +5893,10 @@ def hint_for(etype, emsg, default=None, unit=None, line=None):
                 "загрузки снова делай set(...)")
     if etype == "JSONDecodeError" and unit is not None and line and "json.load" in (source_line(unit.file, line) or ""):
         return "файл данных пустой или испорчен - в нём не JSON: загрузку оберни в try и лови json.JSONDecodeError"
+    if etype == "IndexError" and unit is not None and line and "[0]" in (source_line(unit.file, line) or "") and \
+            uses_requests([unit]):
+        return ("сайт ответил пустым списком [] (так API НБУ отвечает на код, которого не знает), а [0] берут без "
+                "проверки: сначала if len(data) == 0: return None")
     if etype == "ValueError" and re.search(r"\b(max|min)\(\) (arg is an empty sequence|iterable argument is empty)",
                                            emsg):
         word = re.search(r"\b(max|min)\(\)", emsg).group(1)
@@ -7085,6 +7272,24 @@ def data_file(ctx):
     return None
 
 
+def none_on_purpose(ctx, file, line):
+    """В строке line используется имя, которому раньше присвоили ответ своей функции, а та нарочно возвращает None
+    (return None: «курса нет»). (имя, функция) или None."""
+    text = source_line(file, line) if line else ""
+    units = [ctx["prog"]] + list(ctx["mods"].values())
+    funcs = {name: fn for u in units if u.tree is not None for name, fn in u.funcs.items()}
+    for u in units:
+        if u.tree is None or u.file != file:
+            continue
+        for a in ast.walk(u.tree):
+            if isinstance(a, ast.Assign) and len(a.targets) == 1 and isinstance(a.targets[0], ast.Name) and \
+                    isinstance(a.value, ast.Call) and call_name(a.value) in funcs and a.lineno <= line and \
+                    returns_none_somewhere(funcs[call_name(a.value)]) and \
+                    re.search(r"\b" + re.escape(a.targets[0].id) + r"\b", text):
+                return a.targets[0].id, call_name(a.value)
+    return None
+
+
 def run_once(ctx, code_text, inputs, prep):
     tmp = tempfile.mkdtemp(prefix="check_run_")
     try:
@@ -7096,6 +7301,8 @@ def run_once(ctx, code_text, inputs, prep):
         if prep is not None:
             with open(os.path.join(tmp, prep[0]), "wb") as f:
                 f.write(prep[1])
+        if uses_requests([ctx["prog"]] + list(ctx["mods"].values())):
+            fake_requests_package(tmp)
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
         try:
             r = subprocess.run([sys.executable, "_check_program.py"], cwd=tmp, input="\n".join(inputs) + "\n",
@@ -7253,6 +7460,19 @@ def runtime_finding(ctx, scenario, err, tmp):
         found = re.findall("'(.+?)'", emsg)
         title = f"имя {found[0] if found else ''} не задано"
         fix = ["Задай это имя перед использованием или исправь опечатку (смотри похожие имена выше в программе)."]
+    elif short == "IndexError" and line and "[0]" in source_line(file, line) and \
+            uses_requests([ctx["prog"]] + list(ctx["mods"].values())):
+        title = "сайт ответил пустым списком, а [0] берут без проверки"
+        fix = ["На код, которого сайт не знает (например XYZ), API НБУ отвечает пустым списком [] - это не ошибка "
+               "сайта, а обычный ответ. Перед [0] проверь, что список не пустой:",
+               "    if len(data) == 0:", "        return None",
+               "(data - то, что вернул answer.json(); вместо None - то, что у тебя значит «курса нет».)"]
+    elif short in ("AttributeError", "TypeError") and "NoneType" in emsg and none_on_purpose(ctx, file, line):
+        name, fname = none_on_purpose(ctx, file, line)
+        title = f"в {name} None: так {fname} отвечает, когда значения нет, - а считают с ним без проверки"
+        fix = [f"{fname} нарочно возвращает None (например, курса нет). Сначала проверь {name}, потом считай:",
+               f"    if {name} is None:", "        ...  # что делать без значения (сообщение)", "    else:",
+               "        ...  # здесь считай и печатай"]
     elif short in ("AttributeError", "TypeError") and "NoneType" in emsg:
         title = "в переменной None: функция ничего не вернула"
         fix = ["Чаще всего это загрузка: в конце load-функции нет return data. Допиши return с данными в конце "
@@ -7377,6 +7597,10 @@ def candidates(prompt):
             out += [str(fresh), "1"]
         else:
             out += [str(x) for x in KNOWN] + ["1", "101"]
+    elif kind == "currency":           # сначала знакомый код, во второй раз - код, которого сайт не знает
+        order = ["EUR", "XYZ", "usd", "PLN"]
+        n = sum(1 for k in LOG["kinds"] if k == "currency") % len(order)
+        out += order[n:] + order[:n]
     elif kind == "count":
         out += ["5", "1"]
     elif kind == "money":
@@ -7457,6 +7681,7 @@ finally:
 
 PROMPT_RULES = [
     ("yesno", r"\(j/n\)|\(y/n\)|ja/nein|yes/no|\(д/н\)|да/нет|\(ja/nein\)"),
+    ("currency", r"валют|währung|currency|devise"),
     ("list", r"komma|запят|comma|getrennt|через ,"),
     ("fraction", r"bruch|z/n|дроб"),
     ("year", r"\bjahr\b|\bгод\b|\byear\b"),
@@ -7581,9 +7806,10 @@ def menu_plan(ctx):
     return {"prompt": prompt, "items": items, "exit": exit_key}
 
 
-def walk_once(tmp, plan, choices, known, add_keys, answers=None):
-    """Один запуск в общей временной папке: пункты choices по очереди, потом выход."""
+def walk_once(tmp, plan, choices, known, add_keys, answers=None, offline=False):
+    """Один запуск в общей временной папке: пункты choices по очереди, потом выход. offline - интернета нет."""
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
+               CHECK_OFFLINE="1" if offline else "0",
                CHECK_PLAN=json.dumps({"menu_prompt": plan["prompt"], "choices": choices, "exit": plan["exit"],
                                       "known": known, "add_keys": add_keys, "limit": 60,
                                       "answers": answers or {}, "rules": PROMPT_RULES}))
@@ -7653,6 +7879,9 @@ def walk_menu(ctx):
             f.write(prog.source)
         with open(os.path.join(tmp, "_check_runner.py"), "w", encoding="utf-8") as f:
             f.write(WALK_RUNNER)
+        net = uses_requests([prog] + list(ctx["mods"].values()))
+        if net:
+            fake_requests_package(tmp)
         add_keys = [it["key"] for it in adds]
         queue = []
         if adds:
@@ -7788,6 +8017,21 @@ def walk_menu(ctx):
         if ok:
             PASSED.append("пункты меню с обычными ответами не падают: " + ", ".join(it["key"] for it in ok) +
                           " (ответы подбирала проверка)")
+        if net:                         # как на КР: интернета нет - пункты с запросами не должны падать
+            calm = []
+            for it in shows + middle:
+                if time.time() - started > WALK_SECONDS + 20:
+                    break
+                r, log = walk_once(tmp, plan, [it["key"]], known, add_keys, dict(learned), offline=True)
+                if r is None:
+                    continue
+                err = r.stderr.strip()
+                if r.returncode != 0 and err and not err.splitlines()[-1].startswith("EOFError"):
+                    runtime_finding(ctx, f"{item_text(it)} без интернета", err, tmp)
+                else:
+                    calm.append(it["key"])
+            if calm:
+                PASSED.append("без интернета не падают пункты " + ", ".join(calm))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -7809,7 +8053,8 @@ def probe_finding(ctx, item, prompt, err, tmp, lang_ru, shown_inputs):
     pad = " " * (len(code) - len(code.lstrip()))
     loop = re.search(r"\bwhile\b|\bfor\b", "".join(source_line(file, k) for k in range(max(1, line - 15), line)))
     message = "Такого номера нет" if lang_ru else "Diese Nummer gibt es nicht"
-    add(5, "✗", file, line, f"{item_text(item)} падает, если ввести номер, которого нет (9999)",
+    missing = last.split(": ", 1)[1].strip() if last.startswith("KeyError: ") else "9999"
+    add(5, "✗", file, line, f"{item_text(item)} падает, если ввести номер, которого нет ({missing})",
         [f"Перед тем как брать запись {data}[{key}], проверь номер:", f"    {pad}if {key} not in {data}:",
          f"    {pad}    print(\"{message}\")", f"    {pad}    return" if not loop else f"    {pad}    continue",
          "(return - если это функция пункта меню; если код прямо в цикле меню - continue.)"],
@@ -7931,6 +8176,8 @@ def static_checks(unit, ctx):
     safely(check_return_in_loop, unit)
     safely(check_lost_update, unit)
     safely(check_len_numbering, unit)
+    safely(check_len_number_function, unit)
+    safely(check_total_in_loop, unit)
     safely(check_empty_loop_list, unit)
     safely(check_none_contract, unit, ctx)
     safely(check_dead_code, unit)
@@ -7978,9 +8225,10 @@ def static_checks(unit, ctx):
         safely(check_data_names, ctx)
         safely(check_save_load, ctx)
         safely(check_unused, ctx)
-        if any("pickle" in call_name(n) for n in ast.walk(unit.tree) if isinstance(n, ast.Call)) or \
-                any(m.tree is not None and "pickle" in m.source for m in ctx["mods"].values()):
-            safely(check_justification, ctx)
+        if (any("pickle" in call_name(n) for n in ast.walk(unit.tree) if isinstance(n, ast.Call)) or
+                any(m.tree is not None and "pickle" in m.source for m in ctx["mods"].values())) and \
+                not uses_requests([unit] + list(ctx["mods"].values())):
+            safely(check_justification, ctx)      # PL3 (часть b - сайт): обоснования c) в задании не было
 
 
 def drop_echoes():
