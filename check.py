@@ -28,7 +28,7 @@ JOURNAL = None   # журнал времени (check_журнал.txt): None - 
 import ast, builtins, contextlib, copy, difflib, importlib, importlib.machinery, importlib.util, io, json, keyword, os
 import re, shutil, subprocess, sys, tempfile, textwrap, time, tokenize, traceback, types
 
-VERSION = "21.12.2026-2"
+VERSION = "21.12.2026-3"
 SELF_NAMES = {"check.py", "check_pl3.py", "check_pl4.py"}
 TEMPLATE_FILES = {"veranstaltungsverwaltung.py", "studierendenverwaltung.py", "hausverwaltung.py", "mastermind.py",
                   "bruchrechner.py", "events_lib.py", "students_lib.py", "rent_lib.py"}
@@ -713,11 +713,22 @@ def demote_symptoms(found):
         if tree is None:
             continue
         defs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
-        if any(d.lineno <= f["line"] <= d.end_lineno for d in defs):
+        none_crash = "NoneType" in " ".join(f["fix"]) + f["why"] + f["title"]
+        if any(d.lineno <= f["line"] <= d.end_lineno for d in defs) and not none_crash:
             continue                                    # упала строка внутри функции - это и есть место ошибки
         span = next(((a, b) for a, b, t in CELLS.get(file, []) if a <= f["line"] <= b), (1, f["line"]))
         called = {call_name(c) for top in tree.body if not isinstance(top, ast.FunctionDef) and
-                  span[0] <= top.lineno <= f["line"] for c in ast.walk(top) if isinstance(c, ast.Call)}
+                  span[0] <= top.lineno <= max(f["line"], span[1]) for c in ast.walk(top) if isinstance(c, ast.Call)}
+        by_name = {d.name: d for d in defs if span[0] <= d.lineno <= span[1]}
+        queue = list(called)                            # и функции, которые вызывают вызванные (bill -> order_sum)
+        while queue:
+            d = by_name.get(queue.pop())
+            if d is None:
+                continue
+            for c in ast.walk(d):
+                if isinstance(c, ast.Call) and call_name(c) not in called:
+                    called.add(call_name(c))
+                    queue.append(call_name(c))
         spans = [(d.lineno, d.end_lineno) for d in defs if d.name in called]
         causes = [o for o in found if o is not f and o["sign"] == "✗" and o["file"] == file and
                   o["kind"] not in ("cellrun", "example", "runtime") and
@@ -4214,7 +4225,27 @@ def check_lost_result(unit, ctx):
                 inside(st, unit.parent, (ast.FunctionDef,)).name.startswith("test"):
             continue
         effects = side_effects(fn, own_functions(ctx))
-        if returns_value and not effects:
+        host = inside(st, unit.parent, (ast.FunctionDef,))
+        wanted = None                   # тест РНО2: ___ = total_price(...) - ответ не положили, а дальше нужен total
+        if returns_value and host is not None:
+            assigned = {n.id for n in ast.walk(host) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)} | \
+                set(params_of(host))
+            later = [n.id for n in ast.walk(host) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and
+                     n.lineno > st.lineno and n.id not in assigned and n.id not in funcs and
+                     n.id not in dir(builtins)]
+            back = [r.value.id for r in own_statements(fn) if isinstance(r, ast.Return) and isinstance(r.value, ast.Name)]
+            wanted = next((x for x in back if x in later), None) or (later[0] if len(set(later)) == 1 else None)
+        if wanted:
+            call_text = segment(unit, st.value)
+            add(2, "✗", unit.file, st.lineno, f"ответ {fn.name}(...) никуда не положен, а дальше нужен {wanted}",
+                [f"{fn.name} возвращает ответ, но эта строка его выбрасывает - и {wanted} в {host.name} так и не "
+                 "появляется. Ответ функции кладут в переменную:"],
+                f"Python упадёт: NameError: name '{wanted}' is not defined.", kind="lost", key=f"lost:{st.lineno}",
+                node=st.value, before=call_text, after=f"{wanted} = {call_text}")
+            FOUND[:] = [f for f in FOUND if not (f.get("kind") in ("name", "scope", "undef") or
+                                                 f.get("key", "").startswith("name:")) or
+                        f"{wanted}" not in f["title"] or not (host.lineno <= (f["line"] or 0) <= host.end_lineno)]
+        elif returns_value and not effects:
             add(3, "!", unit.file, st.lineno, f"результат {fn.name}(...) никуда не попадает",
                 [f"{fn.name} ничего не меняет и не печатает - она только возвращает ответ. Сохрани его в переменную "
                  "или напечатай."], kind="lost", key=f"lost:{st.lineno}", node=st.value,
@@ -4740,7 +4771,7 @@ def check_lost_update(unit):
             for i, st in enumerate(body):
                 if not (isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name)
                         and isinstance(st.value, ast.Subscript) and str_field(st.value)
-                        and isinstance(st.value.value, ast.Subscript)):
+                        and isinstance(st.value.value, (ast.Subscript, ast.Name))):
                     continue
                 name, src = st.targets[0].id, segment(unit, st.value) or unparse(st.value)
                 aug = next((n for later in body[i + 1:] for n in ast.walk(later) if isinstance(n, ast.AugAssign)
@@ -4749,7 +4780,14 @@ def check_lost_update(unit):
                     continue
                 used = any(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load) and
                            n.lineno > aug.lineno for n in ast.walk(fn))
-                if used:
+                step_one = isinstance(aug.value, ast.Constant) and aug.value.value in (1, -1) and \
+                    isinstance(aug.op, (ast.Add, ast.Sub))
+                stored = any(isinstance(n, (ast.Assign, ast.AugAssign)) and any(
+                    isinstance(t, ast.Subscript) and str_field(t) == str_field(st.value) for t in
+                    (n.targets if isinstance(n, ast.Assign) else [n.target])) for n in ast.walk(fn))
+                if used and not (step_one and not stored):
+                    continue                    # копию посчитали и используют - это может быть нарочно
+                if isinstance(st.value.value, ast.Name) and not step_one:
                     continue
                 op = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}.get(type(aug.op), "+")
                 value = segment(unit, aug.value) or unparse(aug.value)
@@ -4758,8 +4796,9 @@ def check_lost_update(unit):
                 add(3, "✗", unit.file, aug.lineno,
                     f"{name} {op}= ... меняет только переменную {name}: запись в словаре остаётся прежней",
                     [f"В {name} лежит копия числа из записи. После {name} {op}= {value} меняется только {name}, а "
-                     f"{src} - нет, и дальше {name} нигде не используется. Меняй прямо в записи (а строку "
-                     f"{name} = {src} тогда можно убрать):"],
+                     f"{src} - нет: запись осталась прежней. Меняй прямо в записи " +
+                     (f"(строку {name} = {src} тогда можно убрать, а дальше вместо {name} пиши {src}):" if used else
+                      f"(а строку {name} = {src} тогда можно убрать):")],
                     "Проверочный код покажет прежнее число: изменение потерялось.", kind="lostupdate",
                     key=f"lostupdate:{fn.name}:{name}", node=aug.target, before=line.strip(),
                     after=f"{src} {op}= {value}")
@@ -8075,6 +8114,7 @@ PROFILES = {
     'sr2_2': {'tasks': [{'part': 1, 'n': 1, 'title': 'Тревога по пульсу', 'funcs': ['alarm'], 'runs': [{'in': [], 'out': 'True False False True False'}]}, {'part': 1, 'n': 2, 'title': 'Сдал экзамен', 'funcs': ['passed'], 'runs': [{'in': [], 'out': 'Сдали: [1.3, 2.0, 4.0]\nВсе оценки: [1.3, 4.7, 2.0, 5.0, 4.0]'}]}, {'part': 1, 'n': 3, 'title': 'Счёт в кафе', 'funcs': ['total'], 'runs': [{'in': [], 'out': 'Итого: 25.5'}]}, {'part': 1, 'n': 4, 'title': 'Курсы на день', 'funcs': ['show_day'], 'runs': [{'in': [], 'out': '101 Йога: свободно 7\n102 Бокс: свободно 0\nКурсов: 2\nВ этот день курсов нет'}]}]},
     'sr2_3': {'tasks': [{'part': 1, 'n': 1, 'title': 'Давление в шинах', 'funcs': ['need_pump'], 'runs': [{'in': [], 'out': 'True False False True False'}]}, {'part': 1, 'n': 2, 'title': 'Дорогие покупки', 'funcs': ['expensive'], 'runs': [{'in': [], 'out': 'Дорогие: [12.5, 40.0, 15.0]\nВсе цены: [12.5, 3.0, 10.0, 40.0, 7.5, 15.0]'}]}, {'part': 1, 'n': 3, 'title': 'Свободные комнаты', 'funcs': ['free_rooms'], 'runs': [{'in': [], 'out': '102: свободно 2\n103: свободно 1\nКомнат: 2\nСвободных комнат нет'}]}], 'starter': '# Самостоятельная СР2-3. Таймер - 20 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. На 15-й минуте - стоп: F5 в check.py и просто Enter (все задачи),\n#    исправь главное и вставь строку «Итог» в самый конец этого файла.\n#    На 20-й минуте отправь sr2_3.py и check_журнал.txt.\n\n# %% Задача 1 «Давление в шинах»\n# need_pump: float -> bool\ndef need_pump(pressure):\n    pass\n\n\nprint(need_pump(1.9), need_pump(2.0), need_pump(2.5),\n      need_pump(2.6), need_pump(2.2))\n\n# %% Задача 2 «Дорогие покупки»\n# expensive: list float -> list\ndef expensive(prices, limit):\n    pass\n\n\nprices = [12.5, 3.0, 10.0, 40.0, 7.5, 15.0]\nbig = expensive(prices, 10)\nprint("Дорогие:", big)\nprint("Все цены:", prices)\n\n# %% Задача 3 «Свободные комнаты»\n# free_rooms: dict -> None\ndef free_rooms(rooms):\n    for number in rooms:\n        room = rooms[number]       # запись этой комнаты: всё о ней бери из room\n        pass\n\n\nrooms = {\n    101: {"places": 2, "taken": 2},\n    102: {"places": 3, "taken": 1},\n    103: {"places": 1, "taken": 0},\n}\nfull = {201: {"places": 2, "taken": 2}}\nfree_rooms(rooms)\nfree_rooms(full)\n'},
     'sr2_4': {'tasks': [{'part': 1, 'n': 1, 'title': 'Холодильник', 'funcs': ['need_repair'], 'runs': [{'in': [], 'out': 'False True False False True'}]}, {'part': 1, 'n': 2, 'title': 'Короткие треки', 'funcs': ['short_tracks'], 'runs': [{'in': [], 'out': 'Короткие: [3.5, 2.75, 1.5]\nВсе треки: [3.5, 4.0, 2.75, 6.25, 4.0, 1.5]'}]}, {'part': 1, 'n': 3, 'title': 'Не хватает до зачёта', 'funcs': ['need_points'], 'runs': [{'in': [], 'out': '1002 Анна: не хватает 5\n1003 Вера: не хватает 12\nСтудентов: 2\nВсе сдали'}]}], 'starter': '# Самостоятельная СР2-4. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. Таймер зазвенел - финиш: F5 в check.py и сделай то, что под «ФИНИШ».\n#    Потом отправь sr2_4.py и check_журнал.txt.\n\n# %% Задача 1 «Холодильник»\n# need_repair: float -> bool\ndef need_repair(temp):\n    pass\n\n\nprint(need_repair(4.0), need_repair(1.5), need_repair(6.0),\n      need_repair(2.0), need_repair(7.0))\n\n# %% Задача 2 «Короткие треки»\n# short_tracks: list float -> list\ndef short_tracks(durations, limit):\n    pass\n\n\ndurations = [3.5, 4.0, 2.75, 6.25, 4.0, 1.5]\nshort = short_tracks(durations, 4.0)\nprint("Короткие:", short)\nprint("Все треки:", durations)\n\n# %% Задача 3 «Не хватает до зачёта»\n# need_points: dict -> None\ndef need_points(students):\n    pass\n\n\nstudents = {\n    1001: {"name": "Борис", "points": 72},\n    1002: {"name": "Анна", "points": 45},\n    1003: {"name": "Вера", "points": 38},\n}\nstrong = {\n    2001: {"name": "Дана", "points": 50},\n    2002: {"name": "Егор", "points": 91},\n}\nneed_points(students)\nneed_points(strong)\n'},
+    'sr2_5': {'tasks': [{'part': 1, 'n': 1, 'title': 'Счёт в кафе', 'funcs': ['order_sum', 'tip', 'bill'], 'runs': [{'in': [], 'out': '7.5\n11.0\n26.95\n0'}]}, {'part': 1, 'n': 2, 'title': 'Библиотека', 'funcs': ['give', 'free_report'], 'runs': [{'in': [], 'out': 'Нет такой книги\nВсе экземпляры выданы\nВыдано, осталось 0\n102 Война и мир: свободно 2\nВсего книг: 1\nСвободных книг нет'}]}], 'starter': '# Самостоятельная СР2-5. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. Обе задачи ✓ или таймер зазвенел - финиш: F5 в check.py и просто\n#    Enter, сделай то, что он скажет. Потом отправь sr2_5.py и\n#    check_журнал.txt.\n\n# %% Задача 1 «Счёт в кафе»\n# order_sum: list -> float\ndef order_sum(prices):\n    pass\n\n\n# tip: float -> float\ndef tip(total):\n    pass\n\n\n# bill: list -> float\ndef bill(prices):\n    pass\n\n\nprint(bill([4.5, 3.0]))\nprint(bill([6.0, 4.0]))\nprint(bill([12.0, 8.5, 4.0]))\nprint(bill([]))\n\n# %% Задача 2 «Библиотека»\n# give: dict int -> str\ndef give(books, number):\n    pass\n\n\n# free_report: dict -> None\ndef free_report(books):\n    pass\n\n\nbooks = {\n    101: {"title": "Мастер и Маргарита", "copies": 2, "given": 2},\n    102: {"title": "Война и мир", "copies": 3, "given": 1},\n    104: {"title": "Идиот", "copies": 1, "given": 0},\n}\nprint(give(books, 103))\nprint(give(books, 101))\nprint(give(books, 104))\nfree_report(books)\nfree_report({7: {"title": "Тест", "copies": 1, "given": 1}})\n'},
 }
 
 
