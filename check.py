@@ -28,7 +28,7 @@ JOURNAL = None   # журнал времени (check_журнал.txt): None - 
 import ast, builtins, contextlib, copy, difflib, importlib, importlib.machinery, importlib.util, io, json, keyword, os
 import re, shutil, subprocess, sys, tempfile, textwrap, time, tokenize, traceback, types
 
-VERSION = "21.12.2026-1"
+VERSION = "21.12.2026-2"
 SELF_NAMES = {"check.py", "check_pl3.py", "check_pl4.py"}
 TEMPLATE_FILES = {"veranstaltungsverwaltung.py", "studierendenverwaltung.py", "hausverwaltung.py", "mastermind.py",
                   "bruchrechner.py", "events_lib.py", "students_lib.py", "rent_lib.py"}
@@ -8664,8 +8664,14 @@ def drill_clock(path, selected):
     cells = CELLS.get(PROGRAM_NAME[0], [])
     tasks = [key for key, title in cell_keys(cells) if title in CODE_CELLS and title not in ORAL_CELLS]
     sec = now - t0
+    latest = {}                       # последнее состояние каждой задачи: из журнала, а проверенной сейчас - отсюда
+    for _, st in history:
+        latest.update(st)
+    latest.update({key: sign for key, _, sign in states})
+    all_ok = bool(tasks) and all(latest.get(key) == "✓" for key in tasks)
     return {"sec": sec, "phase": "over" if sec >= DRILL_END else "finish" if sec >= DRILL_STOP else "tasks",
-            "states": states, "stuck": stuck, "last": tasks[-1] if tasks else None, "file": os.path.basename(path)}
+            "states": states, "stuck": stuck, "last": tasks[-1] if tasks else None, "file": os.path.basename(path),
+            "all_ok": all_ok}
 
 
 def starter_code(key):
@@ -8711,6 +8717,10 @@ def print_clock(clock, selected):
     states = clock["states"]
     if selected is None and states and all(s == "✓" for _, _, s in states):
         say(f"Время: {sec}. Все задачи ✓ - отправь {clock['file']} и {JOURNAL_FILE}.", " ", "ok")
+        return
+    if selected is not None and clock.get("all_ok"):    # СР2-4: всё ✓ до 15-й минуты, а финиша он так и не сделал
+        say(f"Время: {sec}. Все задачи уже ✓. Последний шаг - финиш: F5 здесь и просто Enter, без номера (проверка "
+            f"всех задач). Потом отправь {clock['file']} и {JOURNAL_FILE}.", " ", "ok")
         return
     say(f"Время: {sec} из {DRILL_END // 60}. На {DRILL_STOP // 60}:00 - стоп и финиш, check.py напомнит.", " ", "dim")
     if clock["stuck"]:
