@@ -28,7 +28,7 @@ JOURNAL = None   # журнал времени (check_журнал.txt): None - 
 import ast, builtins, contextlib, copy, difflib, importlib, importlib.machinery, importlib.util, io, json, keyword, os
 import re, shutil, subprocess, sys, tempfile, textwrap, time, tokenize, traceback, types
 
-VERSION = "23.12.2026-1"
+VERSION = "23.12.2026-2"
 SELF_NAMES = {"check.py", "check_pl3.py", "check_pl4.py"}
 TEMPLATE_FILES = {"veranstaltungsverwaltung.py", "studierendenverwaltung.py", "hausverwaltung.py", "mastermind.py",
                   "bruchrechner.py", "events_lib.py", "students_lib.py", "rent_lib.py"}
@@ -5219,6 +5219,16 @@ def type_mix_fix(file, line_no, emsg):
             if isinstance(node, ast.Constant):
                 continue
             seg = text(node)[0]
+            fn = next((f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and
+                       f.lineno <= line_no <= f.end_lineno), None)
+            names = [a.arg for a in fn.args.args] if fn is not None else []
+            if isinstance(node, ast.Name) and node.id in names and \
+                    sig_kind(declared_types(file, fn)[0][names.index(node.id)] or "") == "number":
+                # СР2-6: discount(prices) при discount: float -> float - чинить надо вызов, а не эту строку
+                return (f"{seg} по сигнатуре - число, а в {fn.name} пришёл {word}",
+                        [f"Эта строка верна: {fn.name} по сигнатуре получает число. Ошибка там, где {fn.name} "
+                         f"вызывают: туда передают {word}. Найди вызов {fn.name}(...) и передай число."],
+                        None, None, node)
             if op == "/" and same_len(num, seg):        # numbers / len(numbers): среднее - это сумма на длину
                 return (f"{seg} - {word}: делить можно число, а не {word}",
                         [f"Среднее - это сумма чисел, делённая на их количество. Сумму {word_gen} даёт sum({seg}):"],
@@ -5269,6 +5279,172 @@ def type_mix_fix(file, line_no, emsg):
                     [f"Если в {seg} число, записанное текстом, переведи его: {conv}({seg}). Если нужна длина "
                      f"текста - len({seg})."], None, None, node)
     return None
+
+
+# ============================================================== в функцию передают не то, что обещает её сигнатура
+SIG_TYPES = ("int", "float", "bool", "str", "list", "dict", "tuple", "set")
+SIG_NUMBERS = ("int", "float", "bool")
+SIG_CONTAINERS = ("list", "dict", "tuple", "set")
+SIG_WORD = {"int": "целое число", "float": "число", "bool": "да/нет", "str": "текст", "list": "список",
+            "dict": "словарь", "tuple": "кортеж", "set": "множество", "number": "число"}
+SIG_WITH = {"number": "как с числом", "list": "как со списком", "dict": "как со словарём", "tuple": "как с кортежем",
+            "set": "как с множеством"}
+
+
+def declared_types(file, fn):
+    """Типы из сигнатуры: ([тип каждого параметра или None], тип результата или None). Аннотации, строка
+    «Сигнатура:» в docstring или комментарий над def (# discount: float -> float, как в заготовках СР)."""
+    args = fn.args.args
+    types = [a.annotation.id if isinstance(a.annotation, ast.Name) and a.annotation.id in SIG_TYPES else None
+             for a in args]
+    ret = fn.returns.id if isinstance(fn.returns, ast.Name) and fn.returns.id in SIG_TYPES else None
+    found = None
+    doc = ast.get_docstring(fn) or ""
+    m = re.search(r"(?:Сигнатура|Signatur)\s*:\s*" + re.escape(fn.name) + r"\s*:\s*([^\n]*?)->\s*(\w+)", doc)
+    if m:
+        found = m
+    else:
+        lines = SOURCES.get(file, [])
+        k = fn.lineno - 2
+        while 0 <= k < len(lines) and lines[k].strip().startswith("#"):
+            m = re.match(r"#\s*" + re.escape(fn.name) + r"\s*:\s*(.*?)->\s*(\w+)", lines[k].strip())
+            if m:
+                found = m
+                break
+            k -= 1
+    if found:
+        words = [w for w in re.split(r"[\s,]+", found.group(1).strip()) if w]
+        if len(words) == len(args) and all(w in SIG_TYPES for w in words):
+            types = [t or w for t, w in zip(types, words)]
+        if ret is None and found.group(2) in SIG_TYPES:
+            ret = found.group(2)
+    return types, ret
+
+
+def sig_kind(t):
+    return "number" if t in SIG_NUMBERS else t
+
+
+def value_type(unit, scope, node, line_no, depth=0):
+    """Какого типа значение в вызове, если это видно из кода: литерал, sorted/split, ответ своей функции по её
+    сигнатуре, параметр по сигнатуре или последнее присваивание выше. Иначе None."""
+    if depth > 3:
+        return None
+    if isinstance(node, (ast.List, ast.ListComp)):
+        return "list"
+    if isinstance(node, (ast.Dict, ast.DictComp)):
+        return "dict"
+    if isinstance(node, (ast.Set, ast.SetComp)):
+        return "set"
+    if isinstance(node, ast.Tuple):
+        return "tuple"
+    if isinstance(node, ast.Constant):
+        return {bool: "bool", int: "int", float: "float", str: "str"}.get(type(node.value))
+    if isinstance(node, ast.Call):
+        name = call_name(node)
+        if name in ("list", "sorted") or name.endswith(".split"):
+            return "list"
+        if name == "dict":
+            return "dict"
+        if name in ("len", "sum", "int", "float", "round", "abs"):
+            return "float"
+        if name in unit.funcs:
+            return declared_types(unit.file, unit.funcs[name])[1]
+        return None
+    if isinstance(node, ast.Name):
+        if isinstance(scope, ast.FunctionDef):
+            names = [a.arg for a in scope.args.args]
+            if node.id in names:
+                decl = declared_types(unit.file, scope)[0][names.index(node.id)]
+                how = used_as(scope, node.id)
+                if decl and how and how != ("container" if decl in SIG_CONTAINERS else "number"):
+                    return None             # функция сама обращается с ним не по сигнатуре - об этом совет выше
+                return decl
+        last = None
+        for a in own_statements(scope):
+            if isinstance(a, ast.Assign) and a.lineno < line_no and len(a.targets) == 1 and \
+                    isinstance(a.targets[0], ast.Name) and a.targets[0].id == node.id and \
+                    (last is None or a.lineno > last.lineno):
+                last = a
+        return value_type(unit, scope, last.value, last.lineno, depth + 1) if last is not None else None
+    return None
+
+
+def used_as(fn, name):
+    """Как функция обращается с параметром name: «container» (len, for, [], append) или «number» (счёт, сравнение)."""
+    for n in own_statements(fn):
+        if isinstance(n, ast.Call) and call_name(n) in ("len", "sum", "sorted", "max", "min") and n.args and \
+                isinstance(n.args[0], ast.Name) and n.args[0].id == name:
+            return "container"
+        if isinstance(n, ast.For) and isinstance(n.iter, ast.Name) and n.iter.id == name:
+            return "container"
+        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == name:
+            return "container"
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and \
+                any(isinstance(a, ast.Name) and a.id == name for a in n.args) and n.func.id not in dir(builtins):
+            return "container"              # basket_sum(total): отдаёт его функции, которая ждёт список
+    for n in own_statements(fn):
+        if isinstance(n, (ast.BinOp, ast.Compare)) and any(isinstance(x, ast.Name) and x.id == name
+                                                           for x in ast.iter_child_nodes(n)):
+            return "number"
+    return None
+
+
+def check_signature_args(unit):
+    """СР2-6: d = discount(prices), а по сигнатуре discount: float -> float в неё приходит сумма (число), а не список.
+    Функция написана по сигнатуре - ✗ на вызове с готовой строкой; переписана под список - совет: работает, но не по
+    спецификации (на КР за это снимают)."""
+    for scope in functions_in(unit.tree) + [unit.tree]:
+        for call in own_statements(scope):
+            if not isinstance(call, ast.Call) or call_name(call) not in unit.funcs:
+                continue
+            target = unit.funcs[call_name(call)]
+            types, _ = declared_types(unit.file, target)
+            params = [a.arg for a in target.args.args]
+            for i, arg in enumerate(call.args[:len(types)]):
+                decl = types[i]
+                act = value_type(unit, scope, arg, call.lineno) if decl else None
+                if not act:
+                    continue
+                dk, ak = sig_kind(decl), sig_kind(act)
+                if dk == ak or "str" in (dk, ak) or {dk, ak} == {"list", "tuple"}:
+                    continue
+                if not (dk in SIG_CONTAINERS or ak in SIG_CONTAINERS):
+                    continue
+                line = source_line(unit.file, call.lineno)
+                a0, a1 = char_col(line, arg.col_offset), char_col(line, arg.end_col_offset)
+                seg = line[a0:a1] if arg.lineno == arg.end_lineno == call.lineno else unparse(arg)
+                sig_text = f"{target.name}: {' '.join(t or '?' for t in types)} -> " \
+                           f"{declared_types(unit.file, target)[1] or '?'}"
+                better = None               # summe = basket_sum(prices) - то, что обещает сигнатура
+                for a in own_statements(scope):
+                    if isinstance(a, ast.Assign) and a.lineno < call.lineno and len(a.targets) == 1 and \
+                            isinstance(a.targets[0], ast.Name) and a.targets[0].id != seg and \
+                            sig_kind(value_type(unit, scope, a.value, a.lineno) or "") == dk:
+                        uses = isinstance(a.value, ast.Call) and any(unparse(x) == seg for x in a.value.args)
+                        if better is None or uses or a.lineno > better[0].lineno and not better[1]:
+                            better = (a, uses)
+                name = better[0].targets[0].id if better else None
+                how = used_as(target, params[i])
+                if how == ("container" if ak in SIG_CONTAINERS else "number"):
+                    add(5, "!", unit.file, call.lineno,
+                        f"{target.name} написана не по своей сигнатуре: в неё приходит {SIG_WORD[ak]}, а не "
+                        f"{SIG_WORD[dk]}",
+                        [f"По сигнатуре ({sig_text}) в {target.name} приходит {SIG_WORD[dk]}. А ты передаёшь {seg} - "
+                         f"{SIG_WORD[ak]}, и внутри {target.name} работаешь с {params[i]} {SIG_WITH[ak]}. Работает, но "
+                         f"не по спецификации - на КР за это снимают баллы. Как по сигнатуре: передай "
+                         + (f"{name} ({SIG_WORD[dk]})" if name else SIG_WORD[dk]) +
+                         f", а внутри {target.name} считай с {params[i]} {SIG_WITH[dk]}."],
+                        kind="sigarg", key=f"sigarg:{target.name}:{call.lineno}", node=arg)
+                else:
+                    fix = [f"Сигнатура {sig_text} обещает: в {target.name} приходит {SIG_WORD[dk]}, а не "
+                           f"{SIG_WORD[ak]}." + (f" Передай {name}:" if name else
+                                                 f" Передай {SIG_WORD[dk]} - его считают до вызова.")]
+                    add(3, "✗", unit.file, call.lineno,
+                        f"{target.name}({seg}): по сигнатуре {target.name} получает {SIG_WORD[dk]}, а {seg} - "
+                        f"{SIG_WORD[ak]}", fix, kind="sigarg", key=f"sigarg:{target.name}:{call.lineno}", node=arg,
+                        before=line.strip() if name else None,
+                        after=(line[:a0] + name + line[a1:]).strip() if name else None)
 
 
 # ============================================================== модуль 3: спецификации и устройство тестов
@@ -6297,14 +6473,34 @@ class LineOut(io.StringIO):
         return out
 
 
-def run_code(code_obj, ns, sandbox, inputs=None, limit=400000, files=None, echo=True, trace_file=None):
+def short_repr(value, width=40):
+    """Значение для подсказки: короткое, как его напечатал бы Python (длинный словарь - только номера)."""
+    try:
+        text = repr(value)
+    except Exception:
+        return "..."
+    if len(text) <= width:
+        return text
+    if isinstance(value, dict):
+        keys = list(value)[:3]
+        return "{" + ", ".join(f"{k!r}: ..." for k in keys) + (", ..." if len(value) > 3 else "") + "}"
+    if isinstance(value, (list, tuple)):
+        inner = ", ".join(short_repr(x, 12) for x in list(value)[:3])
+        o, c = ("[", "]") if isinstance(value, list) else ("(", ")")
+        return o + inner + (", ..." if len(value) > 3 else "") + c
+    return text[:width - 3] + "..."
+
+
+def run_code(code_obj, ns, sandbox, inputs=None, limit=400000, files=None, echo=True, trace_file=None, calls=None):
     """Выполняет code_obj (или функцию без аргументов) в ns. Вернёт словарь: out - вывод (с вводом, как в примере
-    работы), error - (тип, текст, строка, функция) или None, waiting - кончился ввод, steps - сколько строк."""
+    работы), error - (тип, текст, строка, функция) или None, waiting - кончился ввод, steps - сколько строк.
+    calls - список: в него запишется каждый вызов своей функции (имя, аргументы, ответ, строка верхнего уровня)."""
     asker = inputs if callable(inputs) else None
     queue = [] if asker else list(inputs or [])
     out = LineOut(trace_file)
-    state = {"steps": 0}
+    state = {"steps": 0, "top": 0, "ret": 0}
     watch = set(files or [])
+    live = {}                               # кадр функции -> его запись в calls (до return)
 
     def fake_input(prompt=""):
         out.write(str(prompt))
@@ -6325,11 +6521,31 @@ def run_code(code_obj, ns, sandbox, inputs=None, limit=400000, files=None, echo=
 
     def tracer(frame, event, arg):
         if event == "call":
-            return tracer if mine(frame.f_code.co_filename) else None
+            if not mine(frame.f_code.co_filename):
+                return None
+            code = frame.f_code
+            if calls is not None and not code.co_name.startswith("<") and len(calls) < 3000:
+                names = code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
+                try:
+                    shown = ", ".join(short_repr(frame.f_locals.get(a)) for a in names)
+                except Exception:
+                    shown = "..."
+                entry = {"name": code.co_name, "args": shown, "ret": None, "done": False, "top": state["top"],
+                         "depth": len(live)}
+                calls.append(entry)
+                live[id(frame)] = entry
+            return tracer
         if event == "line":
             state["steps"] += 1
+            if frame.f_code.co_name == "<module>":
+                state["top"] = frame.f_lineno
             if state["steps"] > limit:
                 raise StepLimit()
+        elif event == "return" and calls is not None:
+            entry = live.pop(id(frame), None)
+            if entry is not None:
+                entry["ret"], entry["done"], entry["order"] = short_repr(arg), True, state["ret"]
+                state["ret"] += 1
         return tracer
 
     old_input, old_cwd, old_trace = builtins.input, os.getcwd(), sys.gettrace()
@@ -6376,6 +6592,7 @@ def run_code(code_obj, ns, sandbox, inputs=None, limit=400000, files=None, echo=
     result["out"] = out.getvalue()[:200000]
     result["out_lines"] = out.lines() if trace_file else []
     result["steps"] = state["steps"]
+    result["calls"] = calls if calls is not None else []
     return result
 
 
@@ -7110,6 +7327,8 @@ def check_cell_alone(unit, sandbox):
             FOUND[:] = [f for f in FOUND if f.get("key") not in drop]
             return
         mix = type_mix_fix(file, line, emsg) if etype == "TypeError" else None
+        if mix and "по сигнатуре" in mix[0] and any(f.get("kind") == "sigarg" and f["sign"] == "✗" for f in FOUND):
+            return                      # вызов не того типа уже найден - с готовой строкой на самом вызове
         if mix:                         # лаба 12: new_numbers // 2 - делят список, а нужна длина
             title, fix, before, after, node = mix
             add(2, "✗", file, line, title, fix, f"Python упадёт здесь: {etype}: {emsg}." +
@@ -7247,7 +7466,7 @@ def compare_example(unit, sandbox, task, run, number):
     net_offline(offline)
     try:
         r = run_code(code, ns, sandbox, inputs=run["in"], files={unit.path} | {m.path for m in MODULES.values()},
-                     trace_file=unit.path)
+                     trace_file=unit.path, calls=[])
     finally:
         net_offline(False)
     want = normalize_output(run["out"])
@@ -7261,6 +7480,8 @@ def compare_example(unit, sandbox, task, run, number):
             return False
         where = "без интернета" if offline else f"из задания (ввод: {shown_in})"
         mix = type_mix_fix(unit.file, line, emsg) if etype == "TypeError" else None
+        if mix and "по сигнатуре" in mix[0] and any(f.get("kind") == "sigarg" and f["sign"] == "✗" for f in FOUND):
+            return False
         if mix:                         # лаба 12: new_numbers // 2 - делят список, а нужна длина
             title_r, fix_r, before, after, node = mix
             add(2, "✗", unit.file, line, title_r, fix_r, f"На примере {where} программа падает здесь: {etype}: {emsg}.",
@@ -7354,8 +7575,15 @@ def compare_example(unit, sandbox, task, run, number):
                     f"вызова." if inner else "")
             change = unchanged_record_hint(node, w, g) if node is not None and i < len(want) and i < len(got) \
                 else None
+            seen = [c for c in r.get("calls", []) if c["top"] == line_no and c["done"]] if where_fn is None else []
             if change:                          # СР2-5: give без given += 1 - «осталось 1» вместо «осталось 0»
                 fix.append(f"Эту строку печатает строка {line_no}, а значение для неё даёт функция {own[0]}. " + change)
+            elif len(seen) >= 2 and sum(c["name"] == own[0] for c in seen) == 1:
+                # СР2-6: 9 минут на «проверь basket_sum и discount» - покажем, что каждая вернула (его числа)
+                fix.append(f"Эту строку печатает строка {line_no}. Вот что вернула каждая функция в этом вызове "
+                           f"(сдвинутые вправо вызваны внутри функции над ними) - сверь каждый ответ с условием: "
+                           f"какая отвечает не то?")
+                fix += [f"    {'  ' * c['depth']}{c['name']}({c['args']}) → {c['ret']}" for c in seen[:8]]
             else:
                 fix.append(f"Эту строку печатает строка {line_no}, а значение для неё даёт функция {own[0]}. Проверь "
                            f"в ней условие и return - для этого вызова она отвечает не то." + more)
@@ -8424,6 +8652,7 @@ PROFILES = {
     'sr2_4': {'tasks': [{'part': 1, 'n': 1, 'title': 'Холодильник', 'funcs': ['need_repair'], 'runs': [{'in': [], 'out': 'False True False False True'}]}, {'part': 1, 'n': 2, 'title': 'Короткие треки', 'funcs': ['short_tracks'], 'runs': [{'in': [], 'out': 'Короткие: [3.5, 2.75, 1.5]\nВсе треки: [3.5, 4.0, 2.75, 6.25, 4.0, 1.5]'}]}, {'part': 1, 'n': 3, 'title': 'Не хватает до зачёта', 'funcs': ['need_points'], 'runs': [{'in': [], 'out': '1002 Анна: не хватает 5\n1003 Вера: не хватает 12\nСтудентов: 2\nВсе сдали'}]}], 'starter': '# Самостоятельная СР2-4. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. Таймер зазвенел - финиш: F5 в check.py и сделай то, что под «ФИНИШ».\n#    Потом отправь sr2_4.py и check_журнал.txt.\n\n# %% Задача 1 «Холодильник»\n# need_repair: float -> bool\ndef need_repair(temp):\n    pass\n\n\nprint(need_repair(4.0), need_repair(1.5), need_repair(6.0),\n      need_repair(2.0), need_repair(7.0))\n\n# %% Задача 2 «Короткие треки»\n# short_tracks: list float -> list\ndef short_tracks(durations, limit):\n    pass\n\n\ndurations = [3.5, 4.0, 2.75, 6.25, 4.0, 1.5]\nshort = short_tracks(durations, 4.0)\nprint("Короткие:", short)\nprint("Все треки:", durations)\n\n# %% Задача 3 «Не хватает до зачёта»\n# need_points: dict -> None\ndef need_points(students):\n    pass\n\n\nstudents = {\n    1001: {"name": "Борис", "points": 72},\n    1002: {"name": "Анна", "points": 45},\n    1003: {"name": "Вера", "points": 38},\n}\nstrong = {\n    2001: {"name": "Дана", "points": 50},\n    2002: {"name": "Егор", "points": 91},\n}\nneed_points(students)\nneed_points(strong)\n'},
     'sr2_5': {'tasks': [{'part': 1, 'n': 1, 'title': 'Счёт в кафе', 'funcs': ['order_sum', 'tip', 'bill'], 'runs': [{'in': [], 'out': '7.5\n11.0\n26.95\n0'}]}, {'part': 1, 'n': 2, 'title': 'Библиотека', 'funcs': ['give', 'free_report'], 'runs': [{'in': [], 'out': 'Нет такой книги\nВсе экземпляры выданы\nВыдано, осталось 0\n102 Война и мир: свободно 2\nВсего книг: 1\nСвободных книг нет'}]}], 'starter': '# Самостоятельная СР2-5. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. Обе задачи ✓ или таймер зазвенел - финиш: F5 в check.py и просто\n#    Enter, сделай то, что он скажет. Потом отправь sr2_5.py и\n#    check_журнал.txt.\n\n# %% Задача 1 «Счёт в кафе»\n# order_sum: list -> float\ndef order_sum(prices):\n    pass\n\n\n# tip: float -> float\ndef tip(total):\n    pass\n\n\n# bill: list -> float\ndef bill(prices):\n    pass\n\n\nprint(bill([4.5, 3.0]))\nprint(bill([6.0, 4.0]))\nprint(bill([12.0, 8.5, 4.0]))\nprint(bill([]))\n\n# %% Задача 2 «Библиотека»\n# give: dict int -> str\ndef give(books, number):\n    pass\n\n\n# free_report: dict -> None\ndef free_report(books):\n    pass\n\n\nbooks = {\n    101: {"title": "Мастер и Маргарита", "copies": 2, "given": 2},\n    102: {"title": "Война и мир", "copies": 3, "given": 1},\n    104: {"title": "Идиот", "copies": 1, "given": 0},\n}\nprint(give(books, 103))\nprint(give(books, 101))\nprint(give(books, 104))\nfree_report(books)\nfree_report({7: {"title": "Тест", "copies": 1, "given": 1}})\n'},
     'sr2_6': {'tasks': [{'part': 1, 'n': 1, 'title': 'Скидка в магазине', 'funcs': ['basket_sum', 'discount', 'to_pay'], 'runs': [{'in': [], 'out': '75.5\n95.0\n152.0\n0'}]}, {'part': 1, 'n': 2, 'title': 'Кинотеатр', 'funcs': ['sell', 'free_shows'], 'runs': [{'in': [], 'out': 'Нет такого сеанса\nМест нет\nПродано, осталось 0\n12 Сталкер: свободно 3\nВсего сеансов: 1\nСвободных мест нет'}]}], 'starter': '# Самостоятельная СР2-6. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. После каждой правки - F5 в check.py и номер\n#    задачи: ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - замени тело этой функции на pass и\n#    переходи к следующей задаче. Файл всегда должен запускаться.\n# 4. Обе задачи ✓ или таймер зазвенел - финиш: F5 в check.py и просто\n#    Enter, сделай то, что он скажет. Потом отправь sr2_6.py и\n#    check_журнал.txt.\n\n# %% Задача 1 «Скидка в магазине»\n# basket_sum: list -> float\ndef basket_sum(prices):\n    pass\n\n\n# discount: float -> float\ndef discount(total):\n    pass\n\n\n# to_pay: list -> float\ndef to_pay(prices):\n    pass\n\n\nprint(to_pay([30.0, 45.5]))\nprint(to_pay([60.0, 40.0]))\nprint(to_pay([120.0, 30.0, 10.0]))\nprint(to_pay([]))\n\n# %% Задача 2 «Кинотеатр»\n# sell: dict int -> str\ndef sell(shows, number):\n    pass\n\n\n# free_shows: dict -> None\ndef free_shows(shows):\n    pass\n\n\nshows = {\n    11: {"title": "Солярис", "seats": 2, "sold": 2},\n    12: {"title": "Сталкер", "seats": 4, "sold": 1},\n    14: {"title": "Зеркало", "seats": 1, "sold": 0},\n}\nprint(sell(shows, 13))\nprint(sell(shows, 11))\nprint(sell(shows, 14))\nfree_shows(shows)\nfree_shows({5: {"title": "Тест", "seats": 1, "sold": 1}})\n'},
+    'sr2_7': {'tasks': [{'part': 1, 'n': 1, 'title': 'Зарплата за неделю', 'funcs': ['week_sum', 'tax', 'net_pay'], 'runs': [{'in': [], 'out': '270.0\n440.0\n528.44\n0'}]}, {'part': 1, 'n': 2, 'title': 'Спортзал', 'funcs': ['book', 'free_trainings'], 'runs': [{'in': [], 'out': 'Нет такой тренировки\nМест нет\nЗаписано, осталось 0\n22 Бокс: свободно 2\nВсего тренировок: 1\nСвободных мест нет'}]}], 'starter': '# Самостоятельная СР2-7. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. После каждой правки - F5 в check.py и номер\n#    задачи: ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - переходи к следующей задаче. Если\n#    файл из-за неё не запускается, замени тело этой функции на pass.\n# 4. Обе задачи ✓ или таймер зазвенел - финиш: F5 в check.py и просто\n#    Enter, сделай то, что он скажет. Потом отправь sr2_7.py и\n#    check_журнал.txt.\n\n# %% Задача 1 «Зарплата за неделю»\n# week_sum: list -> float\ndef week_sum(pays):\n    pass\n\n\n# tax: float -> float\ndef tax(total):\n    pass\n\n\n# net_pay: list -> float\ndef net_pay(pays):\n    pass\n\n\nprint(net_pay([120.0, 150.0]))\nprint(net_pay([300.0, 200.0]))\nprint(net_pay([250.0, 250.0, 100.5]))\nprint(net_pay([]))\n\n# %% Задача 2 «Спортзал»\n# book: dict int -> str\ndef book(trainings, number):\n    pass\n\n\n# free_trainings: dict -> None\ndef free_trainings(trainings):\n    pass\n\n\ntrainings = {\n    21: {"title": "Йога", "places": 2, "booked": 2},\n    22: {"title": "Бокс", "places": 5, "booked": 3},\n    24: {"title": "Пилатес", "places": 1, "booked": 0},\n}\nprint(book(trainings, 23))\nprint(book(trainings, 21))\nprint(book(trainings, 24))\nfree_trainings(trainings)\nfree_trainings({7: {"title": "Тест", "places": 1, "booked": 1}})\n'},
 }
 
 
@@ -8523,6 +8752,7 @@ def static_checks(unit, ctx):
     safely(check_files, unit)
     safely(check_misc, unit, ctx)
     safely(check_loop_shadows_param, unit)
+    safely(check_signature_args, unit)
     safely(check_return_in_loop, unit)
     safely(check_lost_update, unit)
     safely(check_len_numbering, unit)
@@ -9085,11 +9315,19 @@ def print_clock(clock, selected, found=()):
     say(f"Время: {sec} из {DRILL_END // 60}. На {DRILL_STOP // 60}:00 - стоп и финиш, check.py напомнит.", " ", "dim")
     if clock["stuck"]:
         key, _, since = clock["stuck"]
-        more = (". Это последняя задача - значит, сразу к финишу: F5 здесь и просто Enter" if key == clock["last"] else
+        last = key == clock["last"]
+        breaks = any(b[0] == key for b in file_breakers(found, clock))
+        if not breaks:                  # СР2-6: файл запускается - стирать нечего, просто дальше
+            say(f"Задача {key} не выходит уже {clock_text(time.time() - since)}. Правило «3 минуты»: " +
+                ("это последняя задача - сразу к финишу: F5 здесь и просто Enter." if last else
+                 "переходи к следующей задаче.") + " Файл запускается - ничего не стирай; вернёшься, если останется "
+                "время.", " ", "warn")
+            return
+        more = (". Это последняя задача - значит, сразу к финишу: F5 здесь и просто Enter" if last else
                 ", и переходи к следующей")
         func = stuck_function(found, clock["stuck"][1])
-        what = (f"замени тело функции {func} на pass, как в заготовке (остальное не трогай)" if func else
-                "верни в ней pass, как в заготовке")
+        what = (f"она ломает весь файл - замени тело функции {func} на pass, как в заготовке (остальное не трогай)"
+                if func else "она ломает весь файл - верни в ней pass, как в заготовке")
         say(f"Задача {key} не выходит уже {clock_text(time.time() - since)}. Правило «3 минуты»: {what}{more}.",
             " ", "warn")
 
@@ -9200,7 +9438,8 @@ def drill_start(path):
     print()
     say(f"Таймер - на {DRILL_STOP // 60} минут. Решай задачи по порядку. Сделал задачу - снова F5 здесь и номер "
         "задачи.", " ")
-    say(f"Застрял на одной функции на 3 минуты - замени её тело на pass и иди дальше. С {DRILL_STOP // 60}-й минуты "
+    say(f"Застрял на одной задаче на 3 минуты - иди дальше (если файл из-за неё не запускается, замени тело этой "
+        f"функции на pass). С {DRILL_STOP // 60}-й минуты "
         "check.py вместо «ГЛАВНОЕ» покажет «ФИНИШ» - сделай то, что там написано.", " ")
     say(f"Время каждой проверки check.py пишет в {JOURNAL_FILE} рядом с твоим файлом - отправь его вместе с файлом.",
         " ", "dim")
