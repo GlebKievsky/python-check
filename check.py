@@ -28,7 +28,7 @@ JOURNAL = None   # журнал времени (check_журнал.txt): None - 
 import ast, builtins, contextlib, copy, difflib, importlib, importlib.machinery, importlib.util, io, json, keyword, os
 import re, shutil, subprocess, sys, tempfile, textwrap, time, tokenize, traceback, types
 
-VERSION = "22.12.2026-1"
+VERSION = "23.12.2026-1"
 SELF_NAMES = {"check.py", "check_pl3.py", "check_pl4.py"}
 TEMPLATE_FILES = {"veranstaltungsverwaltung.py", "studierendenverwaltung.py", "hausverwaltung.py", "mastermind.py",
                   "bruchrechner.py", "events_lib.py", "students_lib.py", "rent_lib.py"}
@@ -5147,6 +5147,130 @@ def check_total_in_loop(unit):
                 kind="totalloop", key=f"totalloop:{st.lineno}", node=st)
 
 
+# ============================================================== «данные не того типа»: что именно и готовая строка
+CONTAINER_WORD = {"list": ("список", "списка"), "tuple": ("кортеж", "кортежа"), "dict": ("словарь", "словаря"),
+                  "set": ("множество", "множества")}
+NUMBER_TYPES = ("int", "float", "bool")
+OP_OF = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.FloorDiv: "//", ast.Mod: "%", ast.Pow: "**"}
+CMP_OF = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}
+
+
+def type_mix_fix(file, line_no, emsg):
+    """TypeError «данные не того типа» в строке line_no: что именно не так и готовая строка. (заголовок, шаги, было,
+    стало, узел для галочки) или None. Лаба 12: middle = new_numbers // 2 - делят сам список, а нужна его длина len(new_numbers)."""
+    m = re.match(r"unsupported operand type\(s\) for ([^\s:]+?)=?: '(\w+)' and '(\w+)'", emsg)
+    c = re.match(r"'([<>]=?)' not supported between instances of '(\w+)' and '(\w+)'", emsg)
+    s = re.match(r'can only concatenate str \(not "(\w+)"\) to str', emsg)
+    if m:
+        op, left_t, right_t = m.groups()
+    elif c:
+        op, left_t, right_t = c.groups()
+    elif s:
+        op, left_t, right_t = "+", "str", s.group(1)
+    else:
+        return None
+    if "NoneType" in (left_t, right_t):
+        return None                             # None - своя подсказка: функция ничего не вернула
+    try:
+        tree = ast.parse("\n".join(SOURCES.get(file, [])))
+    except SyntaxError:
+        return None
+    line = source_line(file, line_no)
+    pairs = []                                  # (левая часть, правая часть) этого действия в этой строке
+    for n in ast.walk(tree):
+        if getattr(n, "lineno", None) != line_no or getattr(n, "end_lineno", None) != line_no:
+            continue
+        if isinstance(n, ast.BinOp) and OP_OF.get(type(n.op)) == op:
+            pairs.append((n.left, n.right))
+        elif isinstance(n, ast.AugAssign) and OP_OF.get(type(n.op)) == op:
+            pairs.append((n.target, n.value))
+        elif isinstance(n, ast.Compare) and len(n.ops) == 1 and CMP_OF.get(type(n.ops[0])) == op:
+            pairs.append((n.left, n.comparators[0]))
+
+    def text(node, src=None):
+        src = line if src is None else src
+        a, b = char_col(src, node.col_offset), char_col(src, node.end_col_offset)
+        return src[a:b], a, b
+
+    def put(node, new, src=None):
+        src = line if src is None else src
+        _, a, b = text(node, src)
+        return (src[:a] + new + src[b:]).strip()
+
+    def same_len(node, seg):                    # len(numbers) или count = len(numbers)
+        if isinstance(node, ast.Call) and call_name(node) == "len" and node.args and \
+                text(node.args[0])[0] == seg:
+            return True
+        if isinstance(node, ast.Name):
+            for a in ast.walk(tree):
+                if isinstance(a, ast.Assign) and a.lineno < line_no and len(a.targets) == 1 and \
+                        isinstance(a.targets[0], ast.Name) and a.targets[0].id == node.id and \
+                        isinstance(a.value, ast.Call) and call_name(a.value) == "len" and a.value.args and \
+                        isinstance(a.value.args[0], ast.Name) and a.value.args[0].id == seg:
+                    return True
+        return False
+
+    cont = left_t if left_t in CONTAINER_WORD else right_t if right_t in CONTAINER_WORD else None
+    other = right_t if cont == left_t else left_t
+    if cont and other in NUMBER_TYPES and op in ("/", "//", "%", "-", "<", "<=", ">", ">="):
+        word, word_gen = CONTAINER_WORD[cont]
+        for l, r in pairs:
+            node, num = (l, r) if cont == left_t else (r, l)
+            if isinstance(node, ast.Constant):
+                continue
+            seg = text(node)[0]
+            if op == "/" and same_len(num, seg):        # numbers / len(numbers): среднее - это сумма на длину
+                return (f"{seg} - {word}: делить можно число, а не {word}",
+                        [f"Среднее - это сумма чисел, делённая на их количество. Сумму {word_gen} даёт sum({seg}):"],
+                        line.strip(), put(node, f"sum({seg})"), node)
+            if op in ("/", "//", "%"):
+                title = f"{seg} - {word}: делить можно число, а не {word}"
+            elif op == "-":
+                title = f"{seg} - {word}: вычитать можно из числа, а не из {word_gen}"
+            else:
+                title = f"{seg} - {word}, а сравнивают его с числом"
+            return (title, [f"{seg} - это {word} целиком, а не число. Сколько в нём элементов, даёт len({seg}) - "
+                            f"дальше считай с ним:"], line.strip(), put(node, f"len({seg})"), node)
+        return None
+    if "str" not in (left_t, right_t) or not ({left_t, right_t} & set(NUMBER_TYPES)):
+        return None
+    num_t = right_t if left_t == "str" else left_t
+    conv = "float" if num_t == "float" else "int"
+    for l, r in pairs:
+        node, num = (l, r) if left_t == "str" else (r, l)
+        seg = text(node)[0]
+        asked = node if isinstance(node, ast.Call) and call_name(node) == "input" else None
+        if asked is not None:                   # int(input(...)) прямо здесь
+            return (f"{seg} - текст, а не число",
+                    ["input() всегда отдаёт текст, даже если ввели цифры: \"5\" - это текст, а не число 5. "
+                     f"Переведи в число (дробное - float(...)):"], line.strip(), put(node, f"{conv}({seg})"), node)
+        if isinstance(node, ast.Name):
+            given = None                        # последнее name = input(...) выше этой строки
+            for a in ast.walk(tree):
+                if isinstance(a, ast.Assign) and a.lineno < line_no and len(a.targets) == 1 and \
+                        isinstance(a.targets[0], ast.Name) and a.targets[0].id == node.id and \
+                        isinstance(a.value, ast.Call) and call_name(a.value) == "input" and \
+                        a.value.lineno == a.value.end_lineno and (given is None or a.lineno > given.lineno):
+                    given = a
+            if given is not None:
+                src = source_line(file, given.lineno)
+                call = text(given.value, src)[0]
+                return (f"{node.id} - текст из input(), а не число",
+                        ["input() всегда отдаёт текст, даже если ввели цифры: \"5\" - это текст, а не число 5. "
+                         f"Переведи в число сразу при вводе - в строке {given.lineno} (дробное - float(...)):"],
+                        src.strip(), put(given.value, f"{conv}({call})", src), node)
+        if op == "+" and isinstance(node, (ast.Constant, ast.JoinedStr)) and not isinstance(num, ast.Constant):
+            num_seg = text(num)[0]              # "Итог: " + total - текст и число склеивают плюсом
+            return (f"+ склеивает только текст с текстом, а {num_seg} - число",
+                    [f"Переведи число в текст: str({num_seg}) (или напиши всю строку как f-строку):"],
+                    line.strip(), put(num, f"str({num_seg})"), num)
+        if op in ("/", "//", "%", "-", "<", "<=", ">", ">=") and not isinstance(node, ast.Constant):
+            return (f"{seg} - текст (строка), а не число",
+                    [f"Если в {seg} число, записанное текстом, переведи его: {conv}({seg}). Если нужна длина "
+                     f"текста - len({seg})."], None, None, node)
+    return None
+
+
 # ============================================================== модуль 3: спецификации и устройство тестов
 FIELD = {
     "sig": re.compile(r"^\s*(сигнатура|signatur|signature)\s*:\s*(.*)$", re.I),
@@ -6985,6 +7109,13 @@ def check_cell_alone(unit, sandbox):
                 key=f"strindex:{unit.cell}:{line}", before=before, after=after)
             FOUND[:] = [f for f in FOUND if f.get("key") not in drop]
             return
+        mix = type_mix_fix(file, line, emsg) if etype == "TypeError" else None
+        if mix:                         # лаба 12: new_numbers // 2 - делят список, а нужна длина
+            title, fix, before, after, node = mix
+            add(2, "✗", file, line, title, fix, f"Python упадёт здесь: {etype}: {emsg}." +
+                (f" Ответы на вопросы подбирала проверка: {shown}." if given else ""), kind="cellrun",
+                key=f"cellrun:{unit.cell}:{line}", node=node, before=before, after=after)
+            return
         record = record_crash_fix(unit, line, etype, emsg) if file == unit.file and not given else None
         if record:                      # словарь записей: поле у всего словаря, номера нет, номер - строка
             title, fix, before, after = record
@@ -7129,6 +7260,12 @@ def compare_example(unit, sandbox, task, run, number):
         if any(f["line"] == line and f["file"] == unit.file and f["level"] <= 3 for f in FOUND):
             return False
         where = "без интернета" if offline else f"из задания (ввод: {shown_in})"
+        mix = type_mix_fix(unit.file, line, emsg) if etype == "TypeError" else None
+        if mix:                         # лаба 12: new_numbers // 2 - делят список, а нужна длина
+            title_r, fix_r, before, after, node = mix
+            add(2, "✗", unit.file, line, title_r, fix_r, f"На примере {where} программа падает здесь: {etype}: {emsg}.",
+                kind="example", key=f"example:{unit.cell}:{number}", node=node, before=before, after=after)
+            return False
         record = record_crash_fix(unit, line, etype, emsg) if not run["in"] else None
         if record:
             title_r, fix_r, before, after = record
@@ -7650,6 +7787,8 @@ def runtime_finding(ctx, scenario, err, tmp):
             line, func = int(m.group(2)), m.group(3).strip()
     short = etype.split(".")[-1]
     title, fix = f"программа падает: {short}", []
+    before = after = mix_node = None
+    mix = type_mix_fix(file, line, emsg) if short == "TypeError" and line else None
     why = (f"Проверка сама прошла {scenario} - и программа упала в этой строке. Python пишет: {last}"
            if scenario.startswith("пункт") else f"Запуск-проверка ({scenario}): программа упала здесь. Python пишет: {last}")
     if short in ("UnpicklingError", "JSONDecodeError") or (short == "EOFError" and "Ran out of input" in emsg) or \
@@ -7672,6 +7811,8 @@ def runtime_finding(ctx, scenario, err, tmp):
                "сайта, а обычный ответ. Перед [0] проверь, что список не пустой:",
                "    if len(data) == 0:", "        return None",
                "(data - то, что вернул answer.json(); вместо None - то, что у тебя значит «курса нет».)"]
+    elif mix:
+        title, fix, before, after, mix_node = mix
     elif short in ("AttributeError", "TypeError") and "NoneType" in emsg and none_on_purpose(ctx, file, line):
         name, fname = none_on_purpose(ctx, file, line)
         title = f"в {name} None: так {fname} отвечает, когда значения нет, - а считают с ним без проверки"
@@ -7715,7 +7856,8 @@ def runtime_finding(ctx, scenario, err, tmp):
                 f["why"] = (f["why"] + " " if f["why"] else "") + f"Запуск-проверка это подтвердила ({scenario})."
             return
     level = 5 if ("испорч" in scenario or "пуст" in scenario) else 2
-    add(level, "✗", file, line, title, fix, why, kind="runtime", key=f"runtime:{file}:{line}:{short}")
+    add(level, "✗", file, line, title, fix, why, kind="runtime", key=f"runtime:{file}:{line}:{short}", node=mix_node,
+        before=before, after=after)
 
 # ============================================================== обход меню: каждый пункт с подобранными ответами
 WALK_RUNNER = r"""
