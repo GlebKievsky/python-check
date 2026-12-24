@@ -28,7 +28,7 @@ JOURNAL = None   # журнал времени (check_журнал.txt): None - 
 import ast, builtins, contextlib, copy, difflib, importlib, importlib.machinery, importlib.util, io, json, keyword, os
 import re, shutil, subprocess, sys, tempfile, textwrap, time, tokenize, traceback, types
 
-VERSION = "23.12.2026-2"
+VERSION = "24.12.2026-1"
 SELF_NAMES = {"check.py", "check_pl3.py", "check_pl4.py"}
 TEMPLATE_FILES = {"veranstaltungsverwaltung.py", "studierendenverwaltung.py", "hausverwaltung.py", "mastermind.py",
                   "bruchrechner.py", "events_lib.py", "students_lib.py", "rent_lib.py"}
@@ -1971,6 +1971,14 @@ def name_fix(unit, ctx, fn, node, others):
                             + why], line_text.strip(), replace_name(line_text, name, record).strip())
     if near and near not in names_loaded(stmt_of(unit, node)):
         return [came + f" Похоже, нужно {near}."], line_text.strip(), replace_name(line_text, name, near).strip()
+    inner = passed_as(unit, fn, name)
+    if inner:                                   # СР2-6: discount(summe), а в def discount(total) - внутри это total
+        rows = sorted({n.lineno for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == name})
+        given, call = inner
+        return ([f"{name} - это имя там, где {fn.name} вызывают (строка {call.lineno}: {segment(unit, call)}). Внутри "
+                 f"{fn.name} то же значение называется {given} - так написано в def. Замени {name} на {given}" +
+                 (f" (строки {', '.join(map(str, rows))}):" if len(rows) > 1 else ":")],
+                line_text.strip(), re.sub(r"(?<![\w.'\"])" + re.escape(name) + r"\b", given, line_text).strip())
     caller = caller_names(unit, fn, name)
     if caller:
         return ([came + f" {name} есть там, откуда её вызывают ({caller}). Передай его параметром: допиши {name} в "
@@ -2148,6 +2156,21 @@ def value_origin(unit, fn, value_node, containers):
 
 def replace_name(text, old, new):
     return re.sub(r"(?<![\w.'\"])" + re.escape(old) + r"\b", new, text, count=1)
+
+
+def passed_as(unit, fn, name):
+    """Как внутри fn называется то, что ей передают под именем name: discount(summe) при def discount(total) - total.
+    (имя параметра, вызов) или None, если name в fn не передают или передают в разные параметры."""
+    names = [a.arg for a in fn.args.args]
+    hits, first = set(), None
+    for call in ast.walk(unit.tree):
+        if not (isinstance(call, ast.Call) and call_name(call) == fn.name):
+            continue
+        for k, a in enumerate(call.args):
+            if isinstance(a, ast.Name) and a.id == name and k < len(names):
+                hits.add(names[k])
+                first = first or call
+    return (hits.pop(), first) if len(hits) == 1 else None
 
 
 def caller_names(unit, fn, name):
@@ -2335,10 +2358,26 @@ def check_calls(unit, ctx):
             kind=kind, key=key, node=node, before=before, after=after)
 
 
+OPPOSITE = {ast.Lt: ast.GtE, ast.GtE: ast.Lt, ast.Gt: ast.LtE, ast.LtE: ast.Gt, ast.Eq: ast.NotEq, ast.NotEq: ast.Eq,
+            ast.In: ast.NotIn, ast.NotIn: ast.In, ast.Is: ast.IsNot, ast.IsNot: ast.Is}
+
+
+def opposite(a, b):
+    """Условия a и b - противоположные: total < 100 и total >= 100, x in y и x not in y, ok и not ok."""
+    if isinstance(a, ast.UnaryOp) and isinstance(a.op, ast.Not):
+        return ast.dump(a.operand) == ast.dump(b)
+    if isinstance(b, ast.UnaryOp) and isinstance(b.op, ast.Not):
+        return ast.dump(b.operand) == ast.dump(a)
+    return isinstance(a, ast.Compare) and isinstance(b, ast.Compare) and len(a.ops) == len(b.ops) == 1 and \
+        OPPOSITE.get(type(a.ops[0])) is type(b.ops[0]) and ast.dump(a.left) == ast.dump(b.left) and \
+        ast.dump(a.comparators[0]) == ast.dump(b.comparators[0])
+
+
 def falls_off_end(body):
     """True, если функция может дойти до конца без return."""
     if not body:
         return True
+    done = []                                   # условия, после которых уже был return
     for st in body:
         if isinstance(st, (ast.Return, ast.Raise)):
             return False
@@ -2347,12 +2386,21 @@ def falls_off_end(body):
             return False
         if isinstance(st, ast.If) and st.orelse and not falls_off_end(st.body) and not falls_off_end(st.orelse):
             return False
+        cur = st
+        while isinstance(cur, ast.If) and not falls_off_end(cur.body):      # if a: return ... / if не a: return ...
+            if any(opposite(cur.test, t) for t in done):
+                return False
+            done.append(cur.test)
+            cur = cur.orelse[0] if len(cur.orelse) == 1 else None
         if isinstance(st, ast.Try):
             main_path = st.body + st.orelse
             if (st.finalbody and not falls_off_end(st.finalbody)) or \
                     (not falls_off_end(main_path) and all(not falls_off_end(h.body) for h in st.handlers)):
                 return False
         if isinstance(st, ast.With) and not falls_off_end(st.body):
+            return False
+        if isinstance(st, ast.Match) and all(not falls_off_end(c.body) for c in st.cases) and any(
+                isinstance(c.pattern, ast.MatchAs) and c.pattern.pattern is None and c.guard is None for c in st.cases):
             return False
     return True
 
@@ -2411,6 +2459,11 @@ def check_returns(unit, ctx):
                 fix.append(f"Возьми готовую {model} из шаблона ({where_t}) - она делает именно это.")
             else:
                 fix.append("Допиши её: что она должна сделать, и в конце return с результатом.")
+            empty = [n for n, g in unit.funcs.items() if g.lineno < fn.lineno and is_empty(g)] \
+                if file == unit.file else []
+            if empty:                           # to_pay пустая, но и discount перед ней тоже: начинать с discount
+                fix.append(f"Перед ней ещё {'пустые' if len(empty) > 1 else 'пустая'} {', '.join(empty)} - пиши по "
+                           f"порядку, начни с {empty[0]}.")
             add(2, "✗", unit.file, node.lineno, f"функция {fn.name} пустая, а её результат используется", fix,
                 "Результат будет None, и программа упадёт дальше.", kind="empty", key=f"empty:{fn.name}", node=call)
         elif not has_value:
@@ -2437,11 +2490,17 @@ def check_returns(unit, ctx):
                     fix = [f"Последняя строка функции {fn.name} ({file}, строка {last.lineno}) считает значение и "
                            "выбрасывает его. Отдай его через return:"]
                 else:
-                    fix = [f"Допиши последней строкой функции {fn.name} ({file}, после строки {fn.end_lineno}) "
-                           "return с тем, что функция должна отдать" +
-                           ("." if guess_name == "результат" else ":")]
-                    if guess_name != "результат":
-                        fix.append(f"    {pad}return {guess_name}")
+                    owner = ctx["mods"].get(file[:-3], unit) if file != unit.file else unit
+                    ok, spare = answer_guess(owner, fn, guess_name)
+                    if spare:                   # to_pay взяла сумму, а discount ещё никто не вызвал
+                        fix = [f"{fn.name} ещё не дописана ({file}, после строки {fn.end_lineno}). Функция {spare} "
+                               f"уже написана, но её никто не вызывает - похоже, она нужна здесь. Её ответ тоже "
+                               "положи в переменную, посчитай с ним и отдай результат через return."]
+                    else:
+                        fix = [f"Допиши последней строкой функции {fn.name} ({file}, после строки {fn.end_lineno}) "
+                               "return с тем, что функция должна отдать" + (":" if ok else ".")]
+                        if ok:
+                            fix.append(f"    {pad}return {guess_name}")
                 if model and not unit.cell:
                     fix.append(f"Образец - {model} в шаблоне ({where_t}).")
                 add(2, "✗", unit.file, node.lineno, f"{fn.name}(...) ничего не возвращает (нет return), а результат "
@@ -2472,7 +2531,13 @@ def check_returns(unit, ctx):
                     "Результат функции используют дальше - там окажется None.", kind="noreturn",
                     key=f"noreturn:{fn.name}", node=last.value, before=line.strip(), after=f"return {shown}")
             else:
-                if guess_name == "результат":
+                ret = declared_types(file, fn)[1]
+                if ret and unfinished(file, fn):
+                    continue                    # об этом точнее скажет check_unfinished
+                if ret and not none_promised(file, fn):
+                    tip = [f"Если ни один return не сработал, функция дойдёт до конца и вернёт None, а по сигнатуре "
+                           f"она отдаёт {SIG_WORD[ret]}. Допиши последней строкой return с ответом для этого случая."]
+                elif guess_name == "результат":
                     tip = ["Если ни один return не сработал (например, список пустой), функция дойдёт до конца и "
                            "вернёт None молча. Допиши последней строкой, что отдать в этом случае, - хотя бы явно:",
                            f"    {pad}return None"]
@@ -3416,6 +3481,17 @@ def record_fields(ctx):
     return []
 
 
+def text_field(unit):
+    """Поле с названием в записях словаря «номер -> запись» этого файла: "title", "name" - первое, где лежит текст."""
+    for node in ast.walk(unit.tree):
+        if not (isinstance(node, ast.Dict) and node.values and all(isinstance(v, ast.Dict) for v in node.values)):
+            continue
+        for k, v in zip(node.values[0].keys, node.values[0].values):
+            if isinstance(k, ast.Constant) and isinstance(v, ast.Constant) and isinstance(v.value, str):
+                return k.value
+    return None
+
+
 def check_misc(unit, ctx):
     for node in ast.walk(unit.tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "split" \
@@ -3446,7 +3522,8 @@ def check_misc(unit, ctx):
                              "Если хотел вызвать функцию - убери кавычки (и напиши эту функцию). Если это пояснение - "
                              "сделай его комментарием с #."], kind="strstmt", node=st)
         for loop in [n for n in own_statements(fn) if isinstance(n, ast.For)]:
-            if not loop.body or not all(isinstance(s, ast.Assign) for s in loop.body):
+            if not loop.body or not all(isinstance(s, ast.Assign) for s in loop.body) or \
+                    any(is_input_call(n) for s in loop.body for n in ast.walk(s.value)):
                 continue
             made = set()
             for s in loop.body:
@@ -3460,9 +3537,15 @@ def check_misc(unit, ctx):
                 pad = " " * (loop.body[0].col_offset)
                 fields = record_fields(ctx)
                 shown = ", ".join("{" + rec + "['" + k + "']}" for k in fields[:3]) if fields else "{" + rec + "}"
+                ready = f"{{{var}}}: {shown}"
+                pair = [t.id for t in loop.target.elts if isinstance(t, ast.Name)] \
+                    if isinstance(loop.target, ast.Tuple) else []
+                if len(pair) == 2:              # for number, show in shows.items(): free = ... - печатают запись
+                    field = text_field(unit)
+                    ready = f"{{{pair[0]}}}" + (f" {{{pair[1]}['{field}']}}" if field else "") + f": {{{rec}}}"
                 add(3, "✗", unit.file, loop.lineno, "цикл ничего не делает: внутри только присваивание",
-                    [f"Наверное, тут нужно напечатать каждую запись. Допиши в цикл (поля - как в задании):",
-                     f"    {pad}print(f\"{{{var}}}: {shown}\")"], kind="emptyloop", node=loop)
+                    [f"Наверное, тут нужно напечатать каждую запись. Допиши в цикл (текст строки - как в задании):",
+                     f"    {pad}print(f\"{ready}\")"], kind="emptyloop", node=loop)
     if sys.version_info >= (3, 12) and unit.compiled:
         for n in fstring_quote_lines(unit.source):
             line = source_line(unit.file, n)
@@ -5155,9 +5238,74 @@ OP_OF = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.FloorDiv: 
 CMP_OF = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}
 
 
+def number_as_list_fix(file, line_no, is_len, got):
+    """len(total) или for p in total, а total - число (СР2-6 после правки вызова: в discount пришла сумма; РНО1:
+    for year in years без range): (заголовок, шаги, было, стало, узел) или None. got - тип из ошибки: int, float."""
+    try:
+        tree = ast.parse("\n".join(SOURCES.get(file, [])))
+    except SyntaxError:
+        return None
+    node = holder = None
+    for n in ast.walk(tree):
+        if getattr(n, "lineno", None) != line_no:
+            continue
+        if isinstance(n, ast.Call) and n.args and call_name(n) in (("len",) if is_len else ("sum", "sorted", "list",
+                                                                                            "max", "min", "tuple")):
+            node, holder = n.args[0], n
+        elif not is_len and isinstance(n, ast.For):
+            node, holder = n.iter, n
+    if node is None or not isinstance(node, ast.Name):
+        return None
+    fn = next((f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.lineno <= line_no <= f.end_lineno),
+              None)
+    names = [a.arg for a in fn.args.args] if fn is not None else []
+    decl = declared_types(file, fn)[0][names.index(node.id)] if node.id in names else None
+    loop = isinstance(holder, ast.For)
+    title = f"{node.id} - одно число, а не список: " + ("у числа нет длины" if is_len else "for по нему не пройдёт"
+                                                       if loop else f"{call_name(holder)}() с ним не работает")
+    if node.id in names and sig_kind(decl or "") != "number":       # параметр - список, а передали число: чинить вызов
+        k = names.index(node.id)
+        for g in [f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f is not fn]:
+            own = [a.arg for a in g.args.args]
+            for st in ast.walk(g):
+                if isinstance(st, ast.Call) and call_name(st) == fn.name and k < len(st.args) and \
+                        isinstance(st.args[k], ast.Name) and st.args[k].id in own and \
+                        sig_kind(declared_types(file, g)[0][own.index(st.args[k].id)] or "") == "number":
+                    arg = st.args[k].id
+                    return (f"в {fn.name} по сигнатуре нужен список, а пришло число",
+                            [f"Эта строка верна. Ошибка в строке {st.lineno}, где {fn.name} вызывают из {g.name}: "
+                             f"{arg} - уже готовое число. Этот вызов там не нужен - считай прямо с {arg}."],
+                            None, None, holder)
+        if decl:
+            return (f"в {fn.name} вместо списка пришло число",
+                    [f"Эта строка верна: {fn.name} ждёт список {node.id}. Найди, где её вызывают, и передай список, а "
+                     "не число."], None, None, holder)
+    if loop and got == "int":                   # for year in years: повторить years раз - это range
+        line = source_line(file, line_no)
+        s, e = char_col(line, node.col_offset), char_col(line, node.end_col_offset)
+        return title, [f"for перебирает список, словарь или текст. Чтобы цикл прошёл {node.id} раз, нужен range (а от "
+                       f"1 до {node.id} считает range(1, {node.id} + 1)):"], \
+            line.strip(), (line[:s] + f"range({node.id})" + line[e:]).strip(), node
+    if decl:
+        test = next((s for s in ast.walk(fn) if isinstance(s, ast.If) and s.lineno == line_no), None)
+        if is_len and test is not None and not test.orelse and not falls_off_end(test.body):
+            return title, [f"По сигнатуре в {fn.name} приходит одно число. Проверка «список пустой» ему не нужна: "
+                           f"убери строки {test.lineno}-{test.end_lineno}."], None, None, holder
+        return title, [f"По сигнатуре в {fn.name} приходит одно число - {node.id}. " +
+                       ("len() считает элементы списка или буквы текста. " if is_len else "") +
+                       f"Считай прямо с {node.id}."], None, None, holder
+    return title, [("len() считает элементы списка или буквы текста" if is_len else "for перебирает список, словарь "
+                    "или текст" if loop else f"{call_name(holder)}() работает со списком") + f", а в {node.id} одно "
+                   "число. Проверь: наверное, здесь нужна другая переменная."], None, None, holder
+
+
 def type_mix_fix(file, line_no, emsg):
     """TypeError «данные не того типа» в строке line_no: что именно не так и готовая строка. (заголовок, шаги, было,
     стало, узел для галочки) или None. Лаба 12: middle = new_numbers // 2 - делят сам список, а нужна его длина len(new_numbers)."""
+    n = re.match(r"object of type '(\w+)' has no len\(\)|'(\w+)' object is not iterable", emsg)
+    if n:
+        got = n.group(1) or n.group(2)
+        return number_as_list_fix(file, line_no, bool(n.group(1)), got) if got in NUMBER_TYPES else None
     m = re.match(r"unsupported operand type\(s\) for ([^\s:]+?)=?: '(\w+)' and '(\w+)'", emsg)
     c = re.match(r"'([<>]=?)' not supported between instances of '(\w+)' and '(\w+)'", emsg)
     s = re.match(r'can only concatenate str \(not "(\w+)"\) to str', emsg)
@@ -5283,6 +5431,7 @@ def type_mix_fix(file, line_no, emsg):
 
 # ============================================================== в функцию передают не то, что обещает её сигнатура
 SIG_TYPES = ("int", "float", "bool", "str", "list", "dict", "tuple", "set")
+SIG_SHORT = {"f": "float", "i": "int", "s": "str", "b": "bool"}     # короткие типы с листов вуза: heron: f f -> f
 SIG_NUMBERS = ("int", "float", "bool")
 SIG_CONTAINERS = ("list", "dict", "tuple", "set")
 SIG_WORD = {"int": "целое число", "float": "число", "bool": "да/нет", "str": "текст", "list": "список",
@@ -5316,13 +5465,225 @@ def declared_types(file, fn):
         words = [w for w in re.split(r"[\s,]+", found.group(1).strip()) if w]
         if len(words) == len(args) and all(w in SIG_TYPES for w in words):
             types = [t or w for t, w in zip(types, words)]
-        if ret is None and found.group(2) in SIG_TYPES:
-            ret = found.group(2)
+        word = SIG_SHORT.get(found.group(2), found.group(2))
+        if ret is None and word in SIG_TYPES:
+            ret = word
     return types, ret
 
 
 def sig_kind(t):
     return "number" if t in SIG_NUMBERS else t
+
+
+NONE_PROMISE = re.compile(                      # «None, если ...», «или None», «; None», «-> int | None»; но не «(строка, None)»
+    r"(?:или|либо|иначе|верн[её]т|возвращает|отда[её]т|да[её]т|\bor|\||/)\s*None\b|"
+    r"\bNone\b,?\s*(?:если|когда|при|для|иначе|if|when|for)\b|\bNone\b\s*[-—–:=]|[;.]\s*None\b|->[^\n]*\bNone\b|"
+    r"^\s*None\b", re.M | re.I)
+
+
+def none_promised(file, fn):
+    """Обещает ли спецификация None: аннотация str | None, «None, если ...» в docstring или в комментарии над def."""
+    ret = fn.returns
+    if ret is not None and not isinstance(ret, ast.Name) and "None" in unparse(ret):
+        return True
+    text = ast.get_docstring(fn) or ""
+    lines = SOURCES.get(file, [])
+    k = fn.lineno - 2
+    while 0 <= k < len(lines) and lines[k].strip().startswith("#"):
+        text += "\n" + lines[k]
+        k -= 1
+    return bool(NONE_PROMISE.search(text))
+
+
+def none_expected(unit, fn):
+    """Программа сама проверяет ответ этой функции на None (result = find(...); if result is None:) - значит, None от
+    неё ждут, даже если в сигнатуре его не написали."""
+    names = {t.id for a in ast.walk(unit.tree) if isinstance(a, ast.Assign) and isinstance(a.value, ast.Call) and
+             call_name(a.value) == fn.name for t in a.targets if isinstance(t, ast.Name)}
+    for n in ast.walk(unit.tree):
+        if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.comparators[0], ast.Constant) and \
+                n.comparators[0].value is None:
+            left = n.left
+            if isinstance(left, ast.Name) and left.id in names or \
+                    isinstance(left, ast.Call) and call_name(left) == fn.name:
+                return True
+    return False
+
+
+def explicit_none(fn):
+    """В функции есть явный return None (или пустой return) - особый случай в ней уже записан."""
+    return any(isinstance(n, ast.Return) and (n.value is None or (isinstance(n.value, ast.Constant) and
+                                                                  n.value.value is None)) for n in own_statements(fn))
+
+
+def answers(file, fn):
+    """Функция-ответ: по сигнатуре отдаёт значение или в ней есть return с настоящим значением."""
+    return declared_types(file, fn)[1] is not None or any(
+        isinstance(n, ast.Return) and n.value is not None and not (
+            isinstance(n.value, ast.Constant) and n.value.value is None) for n in own_statements(fn))
+
+
+def unfinished(file, fn):
+    """Функция-ответ, у которой return есть не для всех случаев: sell с одним if и return "Нет такого сеанса", а
+    дальше пусто; median с одним «if len(numbers) == 0: return None». Если None обещан, а явного return None нет,
+    то None в конце задуман; return внутри цикла (поиск) - тоже не наверняка."""
+    if not any(isinstance(n, ast.Return) for n in own_statements(fn)) or not falls_off_end(fn.body) or \
+            returns_in_loop(fn):
+        return False
+    if explicit_none(fn):                       # None для особого случая записан явно - в конце должен быть ответ
+        return declared_types(file, fn)[1] is not None
+    return answers(file, fn) and not none_promised(file, fn)
+
+
+def gives_text(file, fn):
+    """Функция отвечает текстом: по сигнатуре -> str или в return стоит строка."""
+    return declared_types(file, fn)[1] == "str" or any(
+        isinstance(n, ast.Return) and (isinstance(n.value, ast.JoinedStr) or (
+            isinstance(n.value, ast.Constant) and isinstance(n.value.value, str))) for n in own_statements(fn))
+
+
+def returns_in_loop(fn):
+    return any(isinstance(n, (ast.For, ast.While)) and any(isinstance(x, ast.Return) for x in ast.walk(n))
+               for n in own_statements(fn))
+
+
+def return_ifs(fn):
+    """Проверки if (и elif) прямо в теле функции, у которых внутри return."""
+    out = []
+    for st in fn.body:
+        while isinstance(st, ast.If) and not falls_off_end(st.body):
+            out.append(st)
+            st = st.orelse[0] if len(st.orelse) == 1 else None
+    return out
+
+
+def when_no_return(unit, fn):
+    """Когда функция доходит до конца без return: «если total < 100 неверно», «если ни один if не сработал»."""
+    ifs = return_ifs(fn)
+    if len(ifs) == 1:
+        text = segment(unit, ifs[0].test)
+        if len(text) <= 40:
+            return f"если {text} неверно"
+    return "если ни один if не сработал" if ifs else "если всё прошло без ошибок"
+
+
+TEXT_METHODS = ("upper", "lower", "strip", "title", "capitalize", "replace", "join", "input")
+
+
+def answer_guess(unit, fn, name):
+    """Годится ли name в «return name» и какую свою функцию ещё никто не вызвал. show = shows[number] - это запись, а
+    не ответ; total = basket_sum(prices) в to_pay - ещё не ответ, пока discount написана, но не вызвана."""
+    made = sorted((a for a in own_statements(fn) if isinstance(a, ast.Assign) and
+                   any(isinstance(t, ast.Name) and t.id == name for t in a.targets)), key=lambda a: a.lineno)
+    if not made:
+        return name != "результат", None
+    inner = {id(x) for n in own_statements(fn) if isinstance(n, (ast.For, ast.While)) for x in ast.walk(n)}
+    value = made[-1].value
+    ret = declared_types(unit.file, fn)[1]
+    if ret and (id(made[0]) in inner or (                       # word = text[i].upper() в цикле - ещё не ответ
+            isinstance(value, ast.Call) and call_name(value).split(".")[-1] in TEXT_METHODS and ret != "str")):
+        return False, None
+    if isinstance(value, ast.Subscript) and isinstance(value.value, ast.Name) and value.value.id in params_of(fn) and \
+            ret not in (None, "dict"):
+        return False, None
+    if isinstance(value, ast.Call) and call_name(value) in unit.funcs:
+        called = {call_name(c) for c in ast.walk(unit.tree) if isinstance(c, ast.Call)}
+        spare = next((n for n, f in unit.funcs.items() if f.lineno < fn.lineno and n not in called and
+                      not is_empty(f) and declared_types(unit.file, f)[1]), None)
+        if spare:
+            return False, spare
+    return True, None
+
+
+def grown_answer(unit, fn):
+    """Переменная, которую собирает последний цикл функции (total += ..., students[...] = ..., names.append(...)), если
+    цикл - последнее, что в ней есть: остался только return. Имя или None."""
+    loop = fn.body[-1]
+    if not isinstance(loop, ast.For):
+        return None
+    start = [t.id for st in fn.body[:-1] if isinstance(st, ast.Assign) for t in st.targets if isinstance(t, ast.Name)]
+    grown = set()
+    for n in ast.walk(loop):
+        if isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name):
+            grown.add(n.target.id)
+        elif isinstance(n, ast.Assign):
+            grown |= {t.value.id for t in n.targets if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name)}
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and \
+                n.func.attr in ("append", "add"):
+            grown.add(n.func.value.id)
+    names = [x for x in dict.fromkeys(start) if x in grown]
+    return names[0] if len(names) == 1 else None
+
+
+def ruled_out(fn):
+    """Единственный if проверяет то, что уже обещает предусловие (x > 0): других случаев по спецификации нет."""
+    pre = parse_spec(ast.get_docstring(fn) or "").get("pre") or ""
+    return any(re.search(rf"\b{re.escape(x)}\b", pre) for st in return_ifs(fn) for x in names_loaded(st.test))
+
+
+def check_unfinished(unit):
+    """Сигнатура обещает ответ (# tax: float -> float), а return в функции ещё нет или он есть не для всех случаев.
+    24.12.2026: раньше check.py молчал, пока функцию никто не вызвал."""
+    for fn in unit.funcs.values():
+        ret = declared_types(unit.file, fn)[1]
+        if ret is None or is_empty(fn) or not falls_off_end(fn.body) or \
+                any(f["key"] == f"noreturn:{fn.name}" and f["file"] == unit.file for f in FOUND):
+            continue
+        nodes = own_statements(fn)
+        pad = " " * fn.body[0].col_offset
+        result = parse_spec(ast.get_docstring(fn) or "").get("result") or ""
+        what = f" По спецификации это: {result[:110].rstrip(' .;,')}." if result else ""
+        if any(isinstance(n, ast.Return) for n in nodes):
+            if not unfinished(unit.file, fn):
+                continue
+            when = when_no_return(unit, fn)
+            ready = grown_answer(unit, fn)
+            if ready:                           # students = {} ... в цикле students[...] = ... - осталось отдать
+                add(2, "✗", unit.file, fn.end_lineno, f"{fn.name} не дописана: в конце нет return",
+                    [f"По сигнатуре {fn.name} отдаёт {SIG_WORD[ret]}, а цикл его уже собрал. Допиши последней строкой, "
+                     "на одном уровне с for:", f"    {pad}return {ready}"], kind="unfinished",
+                    key=f"unfinished:{fn.name}")
+            elif none_expected(unit, fn) and not explicit_none(fn):
+                add(2, "!", unit.file, fn.end_lineno, f"в конце функции {fn.name} нет return",
+                    [f"Если до return дело не дошло, {fn.name} вернёт None молча. Программа этот None проверяет - значит, "
+                     "он задуман. Напиши его явно, последней строкой:", f"    {pad}return None",
+                     "И в сигнатуре: ... или None."], kind="noreturn-end", key=f"noreturn:{fn.name}")
+            elif len(return_ifs(fn)) > 1 or ruled_out(fn):      # может, других случаев и нет - совет, а не ошибка
+                add(2, "!", unit.file, fn.end_lineno, f"в конце функции {fn.name} нет return",
+                    [f"Если ни один if не сработает, {fn.name} вернёт None, а по сигнатуре она отдаёт {SIG_WORD[ret]}. "
+                     "Остался ещё случай - допиши для него return последней строкой. Случаев больше нет - последний if "
+                     f"не нужен, оставь просто return.{what}"], kind="noreturn-end", key=f"noreturn:{fn.name}")
+            else:
+                add(2, "✗", unit.file, fn.end_lineno, f"{fn.name} не дописана: {when}, в ней нет return",
+                    [f"По сигнатуре {fn.name} отдаёт {SIG_WORD[ret]}. А сейчас, {when}, она доходит до конца и отдаёт "
+                     f"None. Допиши этот случай ниже, без отступа if: что функция делает и return с ответом.{what}"],
+                    kind="unfinished", key=f"unfinished:{fn.name}")
+            continue
+        prints = sorted((n for n in nodes if isinstance(n, ast.Call) and call_name(n) == "print"),
+                        key=lambda n: n.lineno)
+        if prints:
+            p = prints[-1]
+            arg = p.args[0] if len(p.args) == 1 and not p.keywords else None
+            ready = arg is not None and (ret == "str" or not isinstance(arg, (ast.JoinedStr, ast.Constant)))
+            line = source_line(unit.file, p.lineno)
+            add(2, "✗", unit.file, p.lineno, f"{fn.name} печатает ответ, а по сигнатуре должна его вернуть",
+                [f"По сигнатуре {fn.name} отдаёт {SIG_WORD[ret]}. print только показывает на экране, а тот, кто вызвал "
+                 "функцию, получает None." + (" Отдай ответ через return:" if ready else " Отдай ответ через return.")],
+                kind="noreturn", key=f"noreturn:{fn.name}", node=p, before=line.strip() if ready else None,
+                after=f"return {segment(unit, arg)}" if ready else None)
+            continue
+        guess = return_guess(fn)
+        ok, spare = answer_guess(unit, fn, guess)
+        if spare:
+            fix = [f"Функция {spare} уже написана, но её никто не вызывает - похоже, она нужна здесь. Её ответ тоже "
+                   "положи в переменную, посчитай с ним и отдай результат через return."]
+        elif ok:
+            fix = [f"По сигнатуре {fn.name} отдаёт {SIG_WORD[ret]}. Допиши последней строкой:", f"    {pad}return {guess}"]
+        else:
+            fix = [f"По сигнатуре {fn.name} отдаёт {SIG_WORD[ret]}.{what} Посчитай это в функции и допиши последней "
+                   "строкой return с ответом."]
+        add(2, "✗", unit.file, fn.end_lineno, f"{fn.name} пока ничего не возвращает: в ней нет return", fix,
+            "Функция без return отдаёт None.", kind="noreturn", key=f"noreturn:{fn.name}")
 
 
 def value_type(unit, scope, node, line_no, depth=0):
@@ -5357,7 +5718,8 @@ def value_type(unit, scope, node, line_no, depth=0):
             if node.id in names:
                 decl = declared_types(unit.file, scope)[0][names.index(node.id)]
                 how = used_as(scope, node.id)
-                if decl and how and how != ("container" if decl in SIG_CONTAINERS else "number"):
+                if decl and how and how != ("container" if decl in SIG_CONTAINERS else "number") and \
+                        sent_kind(unit, scope, node.id, depth) != sig_kind(decl):
                     return None             # функция сама обращается с ним не по сигнатуре - об этом совет выше
                 return decl
         last = None
@@ -5368,6 +5730,19 @@ def value_type(unit, scope, node, line_no, depth=0):
                 last = a
         return value_type(unit, scope, last.value, last.lineno, depth + 1) if last is not None else None
     return None
+
+
+def sent_kind(unit, fn, name, depth):
+    """Что в этом файле на самом деле передают в параметр name при вызовах fn: number, list, ... Разное или не
+    видно - None. (СР2-6: discount(summe) - число, хотя внутри с ним ещё обращаются как со списком.)"""
+    k = [a.arg for a in fn.args.args].index(name)
+    kinds = set()
+    for scope in functions_in(unit.tree) + [unit.tree]:
+        for call in own_statements(scope):
+            if isinstance(call, ast.Call) and call_name(call) == fn.name and k < len(call.args):
+                t = value_type(unit, scope, call.args[k], call.lineno, depth + 1)
+                kinds.add(sig_kind(t) if t else None)
+    return kinds.pop() if len(kinds) == 1 else None
 
 
 def used_as(fn, name):
@@ -5440,6 +5815,15 @@ def check_signature_args(unit):
                     fix = [f"Сигнатура {sig_text} обещает: в {target.name} приходит {SIG_WORD[dk]}, а не "
                            f"{SIG_WORD[ak]}." + (f" Передай {name}:" if name else
                                                  f" Передай {SIG_WORD[dk]} - его считают до вызова.")]
+                    if not name and ak == "number" and isinstance(scope, ast.FunctionDef) and \
+                            isinstance(arg, ast.Name) and arg.id in params_of(scope):
+                        up = unit.parent.get(call)      # summe = basket_sum(total) в discount: total - уже сумма
+                        var = up.targets[0].id if isinstance(up, ast.Assign) and len(up.targets) == 1 and \
+                            isinstance(up.targets[0], ast.Name) else None
+                        fix = [f"{target.name} ждёт {SIG_WORD[dk]}, а {seg} - уже готовое число: таким оно пришло в "
+                               f"{scope.name}. Этот вызов здесь не нужен" +
+                               (f": убери строку {call.lineno}, а дальше в {scope.name} пиши {seg} вместо {var}."
+                                if var and var != seg else f" - считай прямо с {seg}.")]
                     add(3, "✗", unit.file, call.lineno,
                         f"{target.name}({seg}): по сигнатуре {target.name} получает {SIG_WORD[dk]}, а {seg} - "
                         f"{SIG_WORD[ak]}", fix, kind="sigarg", key=f"sigarg:{target.name}:{call.lineno}", node=arg,
@@ -6446,21 +6830,27 @@ class LineOut(io.StringIO):
     def __init__(self, target):
         super().__init__()
         self.target, self.chunks = target, []
+        self.clock = lambda: 0                  # сколько вызовов своих функций уже закончилось (ставит run_code)
 
     def write(self, text):
         if text and self.target:
-            line, frame = 0, sys._getframe(1)
+            line, top, frame = 0, 0, sys._getframe(1)
             while frame is not None:
                 if frame.f_code.co_filename == self.target:
-                    line = frame.f_lineno
-                    break
+                    line = line or frame.f_lineno
+                    if frame.f_code.co_name == "<module>":
+                        top = frame.f_lineno
+                        break
                 frame = frame.f_back
-            self.chunks.append((text, line))
+            self.chunks.append((text, line, top, self.clock()))
         return super().write(text)
 
-    def lines(self):
+    def lines(self, which=1):
+        """Для каждой строки вывода: строка кода с print (which=1), строка верхнего уровня, откуда её вызвали (2),
+        или сколько вызовов своих функций закончилось до неё (3)."""
         out, cur = [], None
-        for text, line in self.chunks:
+        for chunk in self.chunks:
+            text, line = chunk[0], chunk[which]
             parts = text.split("\n")
             for k, part in enumerate(parts):
                 if cur is None and (part or k < len(parts) - 1):
@@ -6498,7 +6888,8 @@ def run_code(code_obj, ns, sandbox, inputs=None, limit=400000, files=None, echo=
     asker = inputs if callable(inputs) else None
     queue = [] if asker else list(inputs or [])
     out = LineOut(trace_file)
-    state = {"steps": 0, "top": 0, "ret": 0}
+    state = {"steps": 0, "top": 0, "ret": 0, "at": 0}
+    out.clock = lambda: state["ret"]
     watch = set(files or [])
     live = {}                               # кадр функции -> его запись в calls (до return)
 
@@ -6527,11 +6918,14 @@ def run_code(code_obj, ns, sandbox, inputs=None, limit=400000, files=None, echo=
             if calls is not None and not code.co_name.startswith("<") and len(calls) < 3000:
                 names = code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
                 try:
-                    shown = ", ".join(short_repr(frame.f_locals.get(a)) for a in names)
+                    vals = [short_repr(frame.f_locals.get(a)) for a in names]
+                    brief = [a if len(v) > 24 and isinstance(frame.f_locals.get(a), (dict, list, set, tuple)) else v
+                             for a, v in zip(names, vals)]
                 except Exception:
-                    shown = "..."
-                entry = {"name": code.co_name, "args": shown, "ret": None, "done": False, "top": state["top"],
-                         "depth": len(live)}
+                    vals = brief = ["..."]
+                entry = {"name": code.co_name, "args": ", ".join(vals), "ret": None, "done": False,
+                         "top": state["top"], "depth": len(live), "call": f"{code.co_name}({', '.join(brief)})",
+                         "raised": False, "line": 0}
                 calls.append(entry)
                 live[id(frame)] = entry
             return tracer
@@ -6540,11 +6934,17 @@ def run_code(code_obj, ns, sandbox, inputs=None, limit=400000, files=None, echo=
             if frame.f_code.co_name == "<module>":
                 state["top"] = frame.f_lineno
             if state["steps"] > limit:
+                state["at"] = frame.f_lineno
                 raise StepLimit()
+            if calls is not None and id(frame) in live:
+                live[id(frame)]["raised"] = False       # ошибку поймал свой except - функция идёт дальше
+        elif event == "exception" and id(frame) in live:
+            live[id(frame)]["raised"] = True            # «return» после ошибки - не ответ функции
         elif event == "return" and calls is not None:
             entry = live.pop(id(frame), None)
             if entry is not None:
                 entry["ret"], entry["done"], entry["order"] = short_repr(arg), True, state["ret"]
+                entry["line"] = frame.f_lineno
                 state["ret"] += 1
         return tracer
 
@@ -6591,6 +6991,9 @@ def run_code(code_obj, ns, sandbox, inputs=None, limit=400000, files=None, echo=
             sys.modules.pop(m, None)
     result["out"] = out.getvalue()[:200000]
     result["out_lines"] = out.lines() if trace_file else []
+    result["out_tops"] = out.lines(2) if trace_file else []
+    result["out_rets"] = out.lines(3) if trace_file else []
+    result["at"] = state["at"]
     result["steps"] = state["steps"]
     result["calls"] = calls if calls is not None else []
     return result
@@ -6698,6 +7101,7 @@ def fresh_namespace(unit, sandbox, mutant=None):
 PROFILE = [None]                # профиль лабы (примеры из задания), если файл - лаба 11-15 или РНО2
 CRASH_AT = {}                   # тест -> строка в нём, где упало (для подсказки «тест ждёт None»)
 CELL_CRASH = {}                 # ячейка -> (ошибка, строка): ячейка падает сама по себе (для «ФИНИШ» самостоятельной)
+EXPLAINED = set()                # (файл, строка) падений, причину которых уже показали в другом месте
 
 
 def none_case(unit, test_line):
@@ -7210,7 +7614,7 @@ def distinguish(unit, sandbox, tests, fn, mutant, consts):
 def check_negative_tests(unit, sandbox, tests):
     """Функция возвращает None на неправильных данных, а ни один тест этого не проверяет."""
     for fn in tested_functions(unit, tests):
-        if not returns_none_somewhere(fn):
+        if not returns_none_somewhere(fn) or unfinished(unit.file, fn):
             continue
         expects_none = False
         for t in tests:
@@ -7303,7 +7707,7 @@ def check_cell_alone(unit, sandbox):
     answer = cell_answerer()
     net_reset()
     r = run_code(code, ns, sandbox, inputs=answer, files={unit.path} | {m.path for m in MODULES.values()},
-                 limit=300000)
+                 limit=300000, calls=[])
     given = answer.given
     if r["error"]:
         etype, emsg, line, func, fname = r["error"]
@@ -7311,6 +7715,8 @@ def check_cell_alone(unit, sandbox):
             return                              # мой ответ мог не подойти по формату (дата, «a; b; c») - не её ошибка
         CELL_CRASH[unit.cell] = (etype, line)
         file = fname if fname and fname != unit.file and fname + "" in SOURCES else unit.file
+        if file == unit.file and unfinished_crash(unit, r):
+            return
         shown = ", ".join(given[:6]) + (" ..." if len(given) > 6 else "")
         same = [f for f in FOUND if f["line"] == line and f["file"] == file and f["level"] <= 3]
         if same:
@@ -7350,10 +7756,22 @@ def check_cell_alone(unit, sandbox):
             "Каждая ячейка должна работать сама по себе (Ctrl+Enter).",
             kind="cellrun", key=f"cellrun:{unit.cell}:{line}")
     elif r["limit"]:
-        add(2, "✗", unit.file, unit.tree.body[0].lineno if unit.tree.body else 0,
-            "ячейка не заканчивается - похоже, бесконечный цикл", ["Проверь while: условие должно когда-то стать "
-                                                                   "неверным, а в while True нужен break."],
-            kind="cellhang", key=f"cellhang:{unit.cell}")
+        loop = max((n for n in ast.walk(unit.tree) if isinstance(n, ast.While) and
+                    n.lineno <= r["at"] <= (n.end_lineno or n.lineno)), key=lambda n: n.lineno, default=None)
+        steps = ["Проверь while: условие должно когда-то стать неверным, а в while True нужен break."]
+        if loop is not None and not isinstance(loop.test, ast.Constant):
+            used = names_loaded(loop.test)
+            moved = {n.id for st in loop.body for n in ast.walk(st) if isinstance(n, ast.Name) and
+                     isinstance(n.ctx, ast.Store)} | {call_name(n).split(".")[0] for st in loop.body for n in ast.walk(st)
+                                                      if isinstance(n, ast.Call) and "." in call_name(n)}
+            if used and not used & moved:       # while n > 0: total += n % 10 - n так и не меняется
+                names, one = " и ".join(sorted(used)), len(used) == 1
+                steps = [f"Внутри цикла не {'меняется' if one else 'меняются'} {names}, поэтому условие "
+                         f"{segment(unit, loop.test)} всегда верно. Допиши в цикл, как {'меняется' if one else 'меняются'} "
+                         f"{names}."]
+        add(2, "✗", unit.file, loop.lineno if loop is not None else unit.tree.body[0].lineno if unit.tree.body else 0,
+            "ячейка не заканчивается - похоже, бесконечный цикл", steps, kind="cellhang",
+            key=f"cellhang:{unit.cell}", node=loop.test if loop is not None else None)
     else:
         PASSED.append(f"{quoted(unit.cell)} запускается сама по себе" if unit.cell else "файл запускается")
         if unit.cell:
@@ -7440,7 +7858,8 @@ def diff_hint(want, got):
     if re.sub(r"[^\w]", "", got) == re.sub(r"[^\w]", "", want):
         return "отличаются знаки препинания (двоеточие, запятая, точка) - пиши как в примере."
     nums_w, nums_g = re.findall(r"-?\d+(?:\.\d+)?", want), re.findall(r"-?\d+(?:\.\d+)?", got)
-    if nums_w and nums_g and len(nums_w) == len(nums_g) and [float(x) for x in nums_w] == [float(x) for x in nums_g]:
+    if nums_w and nums_w != nums_g and line_shape(want) == line_shape(got) and \
+            [float(x) for x in nums_w] == [float(x) for x in nums_g]:
         return "числа те же, но записаны иначе - формат как в примере (например, f\"{x:.2f}\" - два знака после точки)."
     if any(ch.isascii() and ch.isalpha() for ch in got) and not any(ch.isascii() and ch.isalpha() for ch in want) \
             and got.translate(LATIN_LOOK) == want:
@@ -7448,7 +7867,251 @@ def diff_hint(want, got):
     if nums_w and nums_g and line_shape(want) == line_shape(got):
         pair = next(((w, g) for w, g in zip(nums_w, nums_g) if w != g), (nums_w[0], nums_g[0]))
         return f"текст тот же, а число другое: у тебя {pair[1]}, в примере {pair[0]} - проверь, как считается это число."
+    if difflib.SequenceMatcher(None, want, got).ratio() < 0.5:
+        return "в примере здесь совсем другая строка."
     return "сравни эту строку с примером буква в букву."
+
+
+def add_unfinished(unit, level, fn, title, fix, why):
+    """«sell не дописана: для вызова sell(shows, 11) ...» - вместо общей находки check_unfinished: здесь виден вызов."""
+    key = f"unfinished:{fn.name}"
+    FOUND[:] = [f for f in FOUND if not (f["file"] == unit.file and (f["key"] == key or (
+        f["kind"] == "noreturn-end" and f["key"] == f"noreturn:{fn.name}")))]
+    add(level, "✗", unit.file, fn.end_lineno, title, fix, why, kind="unfinished", key=key)
+
+
+def prints_answer(unit, fn):
+    """Про эту функцию уже сказано «печатает ответ, а не возвращает» - None от неё объяснён, вторая находка не нужна."""
+    return any(f["key"] == f"noreturn:{fn.name}" and f["sign"] == "✗" and f["file"] == unit.file for f in FOUND)
+
+
+def fell_off(unit, e):
+    """Вызов e дошёл до конца своей функции-ответа, и ни один return не сработал: None никто не писал. Функция или
+    None. Если None обещан в спецификации, а явного return None нет, - может, так и задумано: тогда тоже None."""
+    fn = unit.funcs.get(e["name"])
+    if fn is None or not e["done"] or e["raised"] or e["ret"] != "None" or is_empty(fn) or \
+            not answers(unit.file, fn) or not explicit_none(fn) and (none_promised(unit.file, fn) or
+                                                                     none_expected(unit, fn)):
+        return None
+    if any(isinstance(n, ast.Return) and n.lineno <= e["line"] <= (n.end_lineno or n.lineno)
+           for n in own_statements(fn)):
+        return None
+    return fn
+
+
+def last_fell_off(unit, r, before=None):
+    """Последний такой вызов (до того, как закончились before вызовов): (функция, вызов) или None."""
+    for e in sorted((e for e in r.get("calls", []) if e["done"] and (before is None or e["order"] < before)),
+                    key=lambda e: e["order"], reverse=True):
+        fn = fell_off(unit, e)
+        if fn is not None:
+            return fn, e["call"]
+    return None
+
+
+def unfinished_call(unit, r, line_no, want):
+    """Строка line_no напечатала None вместо want, потому что своя функция не дописана: (функция, вызов, напечатан ли
+    её ответ как есть) или None. Если функция отдаёт числа, а в примере текст - None там задуман (программа сама
+    печатает «данных нет»), это не про неё."""
+    stmt = stmt_at(unit, line_no)
+    if stmt is None or not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+        return None
+    calls = [(c, c in stmt.value.args and len(stmt.value.args) == 1) for c in ast.walk(stmt.value)
+             if isinstance(c, ast.Call) and c is not stmt.value]
+    for a in [a for a in stmt.value.args if isinstance(a, ast.Name)]:       # answer = sell(...); print(answer)
+        made = [s for s in ast.walk(unit.tree) if isinstance(s, ast.Assign) and s.lineno < line_no and
+                isinstance(s.value, ast.Call) and any(isinstance(t, ast.Name) and t.id == a.id for t in s.targets)]
+        if made:
+            calls.append((max(made, key=lambda s: s.lineno).value, len(stmt.value.args) == 1))
+    plain = re.fullmatch(r"-?\d+(?:\.\d+)?|True|False|[\[({].*[\])}]", want.strip())
+    for call, alone in calls:
+        fn = unit.funcs.get(call_name(call))
+        if fn is None or not (plain or gives_text(unit.file, fn)):
+            continue
+        done = [e for e in r.get("calls", []) if e["name"] == fn.name and fell_off(unit, e) is not None]
+        near = [e for e in done if call.lineno <= e["top"] <= (call.end_lineno or call.lineno)] or done
+        if near:
+            text = segment(unit, call)
+            return fn, text if len(text) <= 40 else near[-1]["call"], alone
+    return None
+
+
+def should_return(unit, fn):
+    """«median отдаёт ...» - что по спецификации должно быть в return (для недописанной функции)."""
+    result = parse_spec(ast.get_docstring(fn) or "").get("result") or ""
+    ret = declared_types(unit.file, fn)[1]
+    if result:
+        return f" По спецификации это: {result[:110].rstrip(' .;,')}."
+    return f" По сигнатуре это {SIG_WORD[ret]}, а что именно - сказано в задании." if ret else \
+        f" Что {fn.name} должна вернуть, сказано в задании."
+
+
+def unfinished_steps(unit, fn, want, alone):
+    """Что дописать: какой ответ нужен в этом случае. Запись по номеру ещё не взята - сначала она."""
+    pad = " " * fn.body[0].col_offset
+    if not alone or re.fullmatch(r"-?\d+(?:\.\d+)?|True|False|[\[({].*[\])}]", want.strip()):
+        return ["Допиши return и для этого случая - под if, последней строкой функции." + should_return(unit, fn)]
+    steps = []
+    kinds = declared_types(unit.file, fn)[0]
+    ps = [a.arg for a in fn.args.args]
+    data = next((p for p, k in zip(ps, kinds) if k == "dict"), None)
+    key = next((p for p, k in zip(ps, kinds) if k in ("int", "str") and p != data), None)
+    nodes = own_statements(fn)
+    taken = any((isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == data and
+                 isinstance(n.slice, ast.Name) and n.slice.id == key) or
+                (isinstance(n, ast.Call) and call_name(n) == f"{data}.get") for n in nodes)
+    if data and key and not taken:
+        rec = data[:-1] if data.endswith("s") and len(data) > 2 else "record"
+        steps = [f"Этого случая в {fn.name} ещё нет. Сначала достань запись по номеру:", f"    {pad}{rec} = {data}[{key}]"]
+    if re.search(r"\d", want):
+        changed = any(isinstance(n, (ast.Assign, ast.AugAssign)) and any(
+            isinstance(t, ast.Subscript) for t in (n.targets if isinstance(n, ast.Assign) else [n.target])) for n in nodes)
+        tail = f"В примере ответ - «{want}»: число в нём посчитай, а не пиши готовым."
+        if changed:
+            steps.append(f"Осталось отдать ответ - последней строкой, под остальными: return с текстом. {tail}")
+        else:
+            steps.append(("Потом допиши" if steps else f"Этого случая в {fn.name} ещё нет. Допиши") + " последние строки: "
+                         f"что {fn.name} делает, когда все проверки выше прошли, и return с ответом. {tail}")
+        return steps
+    quote = "'" if '"' in want else '"'
+    steps.append(("Потом напиши" if steps else f"Этого случая в {fn.name} ещё нет. Напиши") + f" if с условием, когда "
+                 f"отвечать «{want}» (оно в задании), а под ним:")
+    steps.append(f"    {pad}    return {quote}{want}{quote}")
+    return steps
+
+
+def unfinished_crash(unit, r):
+    """Программа упала на None: своя функция дошла до конца без return (discount(100.0) с одним if). Находка сделана -
+    True. EXPLAINED помнит строку падения: второй раз о ней не говорим."""
+    etype, emsg, line = r["error"][:3]
+    hit = last_fell_off(unit, r) if "NoneType" in emsg else None
+    if hit is None:
+        return False
+    fn, call = hit
+    EXPLAINED.add((unit.file, line))
+    if not prints_answer(unit, fn):
+        add_unfinished(unit, 2, fn, f"{fn.name} не дописана: для вызова {call} в ней нет return",
+                       ["Допиши return и для этого случая - под if, последней строкой функции." + should_return(unit, fn)],
+                       f"Функция дошла до конца и отдала None, поэтому строка {line} упала: {etype}.")
+    return True
+
+
+def unfinished_branch(unit, r, i, want, got):
+    """Вывод не тот, потому что функция-ответ отдала None, и программа пошла не в ту ветку: median([5, 1, 3]) ещё без
+    последнего return - «Чисел нет» вместо «Медиана: 3.0» (лаба 12). Находка сделана - True."""
+    rets = r.get("out_rets") or []
+    hit = last_fell_off(unit, r, rets[i] if i < len(rets) else None)
+    if hit is None:
+        return False
+    fn, call = hit
+    if not prints_answer(unit, fn):
+        shown = f"напечатала «{got[i]}», а в примере здесь «{want[i]}»" if i < len(got) else \
+            f"дальше ничего не печатает, а в примере здесь «{want[i]}»"
+        add_unfinished(unit, 2, fn, f"{fn.name} не дописана: для вызова {call} в ней нет ответа",
+                       ["Допиши return и для этого случая - под if, последней строкой функции." + should_return(unit, fn)],
+                       f"Функция дошла до конца без return и отдала None, поэтому программа {shown}.")
+    return True
+
+
+def wrong_branch(unit, r, stmt, i):
+    """print с готовым текстом стоит в ветке if, а в примере на этом месте совсем другая строка: дело в условии, а не в
+    тексте. Подсказка или None."""
+    cond = unit.parent.get(stmt)
+    while cond is not None and not isinstance(cond, (ast.If, ast.FunctionDef, ast.Module)):
+        cond = unit.parent.get(cond)
+    if not isinstance(cond, ast.If):
+        return None
+    own = {call_name(c) for c in ast.walk(cond.test) if isinstance(c, ast.Call) and call_name(c) in unit.funcs}
+    for x in names_loaded(cond.test):           # result = median(numbers); if result is None:
+        for a in ast.walk(unit.tree):
+            if isinstance(a, ast.Assign) and a.lineno < cond.lineno and isinstance(a.value, ast.Call) and \
+                    call_name(a.value) in unit.funcs and any(isinstance(t, ast.Name) and t.id == x for t in a.targets):
+                own.add(call_name(a.value))
+    rets = r.get("out_rets") or []
+    upto = rets[i] if i < len(rets) else None
+    past = [e for e in r.get("calls", []) if e["name"] in own and e["done"] and not e["raised"] and
+            (upto is None or e["order"] < upto)]
+    text = f"Программа пришла в эту ветку из-за if в строке {cond.lineno} ({segment(unit, cond.test)})."
+    if past:
+        e = max(past, key=lambda e: e["order"])
+        return f"{text} Сейчас {e['call']} вернула {e['ret']} - проверь, верно ли это для примера."
+    return f"{text} Проверь это условие: в примере здесь должна сработать другая ветка."
+
+
+def program_missing(unit):
+    """В ячейке пока только функции и данные, а программы под ними (ввод, вызов, print) ещё нет: шаги и строка, после
+    которой её писать. Иначе None."""
+    defs = [st for st in unit.tree.body if isinstance(st, ast.FunctionDef)]
+    for st in unit.tree.body:
+        if isinstance(st, (ast.FunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)) or \
+                isinstance(st, ast.Expr) and isinstance(st.value, (ast.Constant, ast.Name)) or \
+                isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None and safe_value(st.value):
+            continue
+        return None
+    if not defs:
+        return None
+    empty = [f.name for f in defs if is_empty(f)]
+    text = "Под функцией" if len(defs) == 1 else "Под функциями"
+    what = f"вызов {defs[0].name}(...)" if len(defs) == 1 else "вызов функций"
+    first = f"Сначала напиши {' и '.join(empty)}. " if empty else ""
+    return (f"{first}{text} ещё нет программы, которая это печатает: допиши ввод, {what} и print - как в примере.",
+            defs[-1].end_lineno)
+
+
+def expected_printer(unit, r, i):
+    """Функция, которая должна напечатать строку i вывода, а вывод уже кончился: её вызывают на верхнем уровне сразу
+    после того, что напечатано (СР2-6: после трёх print(sell(...)) - free_shows(shows), а не sell). Или None."""
+    tops = r.get("out_tops") or []
+    last = tops[i - 1] if 0 < i <= len(tops) else 0
+    found = []                                  # (функция, сама печатает) по порядку
+    body = []
+    for st in unit.tree.body:                   # if __name__ == "__main__": main()
+        body += st.body if isinstance(st, ast.If) and "__name__" in names_loaded(st.test) else [st]
+    for st in body:
+        if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Call)) or (st.end_lineno or st.lineno) < last or \
+                call_name(st.value).startswith(("test", "run_all")):
+            continue
+        name = call_name(st.value)
+        if name in unit.funcs:
+            found.append((unit.funcs[name], st.lineno <= last))
+        elif st.lineno > last:
+            inner = next((call_name(c) for c in ast.walk(st.value) if isinstance(c, ast.Call) and
+                          call_name(c) in unit.funcs), None)
+            if inner:
+                found.append((unit.funcs[inner], False))
+    if not found:
+        return None
+    return next((fn for fn, now in found[:2] if is_empty(fn)), found[0][0])
+
+
+def total_steps(unit, fn, want, shown):
+    """«Всего сеансов: 1» ещё никто не печатает, а цикл в функции уже есть: итог печатают после цикла. shown - сколько
+    строк эта функция уже напечатала. Шаги или None."""
+    label = re.match(r"^(.*\S:)\s*(-?\d+)$", want)
+    at = max((k for k, st in enumerate(fn.body) if isinstance(st, ast.For)), default=None)
+    if not label or at is None or any(isinstance(n, ast.Call) and call_name(n) == "print" for st in fn.body[at + 1:]
+                                      for n in ast.walk(st)):
+        return None
+    loop = fn.body[at]
+    pad = " " * loop.col_offset
+    grows = {n.target.id for n in ast.walk(loop) if isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name)}
+    zero = [t.id for st in fn.body[:at] if isinstance(st, ast.Assign) and isinstance(st.value, ast.Constant) and
+            st.value.value == 0 for t in st.targets if isinstance(t, ast.Name)]
+    ready = next((z for z in zero if z in grows), None)
+    if ready:
+        return ["Это итог. Его печатают один раз, после цикла - на одном уровне с for:",
+                f"    {pad}print(\"{label.group(1)}\", {ready})"]
+    if int(label.group(2)) != shown:
+        return ["Это итог. Его печатают один раз, после цикла - на одном уровне с for."]
+    inner = next((n for n in ast.walk(loop) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and
+                  call_name(n.value) == "print"), None)
+    gap = " " * (inner.col_offset if inner is not None else loop.col_offset + 4)
+    name = zero[0] if zero else "count"
+    steps = [f"Это итог, а считать для него пока некому" + (f": {name} так и остаётся 0." if zero else
+                                                            f". До цикла заведи {name} = 0.") +
+             " В цикле, сразу под print, допиши:", f"    {gap}{name} += 1",
+             "А после цикла, на одном уровне с for:", f"    {pad}print(\"{label.group(1)}\", {name})"]
+    return steps
 
 
 def without_test_calls(unit):
@@ -7476,7 +8139,8 @@ def compare_example(unit, sandbox, task, run, number):
     with_in = f" (ввод: {shown_in})" if run["in"] else ""
     if r["error"]:
         etype, emsg, line, func, fname = r["error"]
-        if any(f["line"] == line and f["file"] == unit.file and f["level"] <= 3 for f in FOUND):
+        if (unit.file, line) in EXPLAINED or any(f["line"] == line and f["file"] == unit.file and f["level"] <= 3
+                                                 for f in FOUND) or unfinished_crash(unit, r):
             return False
         where = "без интернета" if offline else f"из задания (ввод: {shown_in})"
         mix = type_mix_fix(unit.file, line, emsg) if etype == "TypeError" else None
@@ -7520,6 +8184,20 @@ def compare_example(unit, sandbox, task, run, number):
     w = want[i] if i < len(want) else "(строки нет)"
     g = got[i] if i < len(got) else "(строки нет)"
     printed = r.get("out_lines") or []
+    if i < len(want) and i < len(got) and "None" in g and "None" not in w and i < len(printed) and printed[i]:
+        half = unfinished_call(unit, r, printed[i], w)
+        if half:                        # СР2-6: sell ещё не дописана - None не «так и задумано»
+            fn, call_text, alone = half
+            if prints_answer(unit, fn):
+                return False
+            add_unfinished(unit, 2, fn, f"{fn.name} не дописана: для вызова {call_text} в ней нет ответа",
+                           unfinished_steps(unit, fn, w, alone),
+                           f"В примере здесь «{w}», а у тебя None: функция дошла до конца, и ни один return не "
+                           "сработал.")
+            return False
+    if i < len(want) and not ("None" in w) and not (i < len(got) and "None" in g) and unfinished_branch(unit, r, i, want,
+                                                                                                         got):
+        return False
     shape = shift_shape(want, got, i)
     if shape:          # строка лишняя (напечатана раньше времени) или пропущена - дальше вывод снова как в примере
         shifted = shift_finding(unit, task, want, got, i, printed, shape)
@@ -7529,9 +8207,9 @@ def compare_example(unit, sandbox, task, run, number):
                 "Лектор сверяет вывод с примером буква в букву.", kind="example", key=f"example:{unit.cell}:{number}")
             return False
     if i >= len(got):
-        hint = "у тебя на этом вывод кончился - программа печатает меньше, чем в примере."
+        hint = "У тебя на этом вывод кончился - программа печатает меньше, чем в примере."
     elif i >= len(want):
-        hint = "у тебя лишняя строка - программа печатает то, чего в примере нет."
+        hint = "У тебя лишняя строка - программа печатает то, чего в примере нет."
     else:
         hint = diff_hint(w, g)
         hint = hint[:1].upper() + hint[1:] if hint else hint
@@ -7594,6 +8272,10 @@ def compare_example(unit, sandbox, task, run, number):
             fix.append(f"Эту строку печатает строка {line_no}. {passed[0]} передавали в функцию {passed[1]} (строка "
                        f"{passed[2]}) - похоже, функция изменила его. Если нужен новый список или словарь, функция "
                        "собирает его заново (новый [] или {}), а старый не трогает.")
+        elif args and all(isinstance(a, ast.Constant) for a in args) and i < len(want) and \
+                difflib.SequenceMatcher(None, w, g).ratio() < 0.6 and wrong_branch(unit, r, stmt, i):
+            fix[0] = "В примере здесь совсем другая строка."
+            fix.append(f"Эту строку печатает строка {line_no}. " + wrong_branch(unit, r, stmt, i))
         elif args and all(isinstance(a, ast.Constant) for a in args):
             fix.append(f"Эту строку печатает строка {line_no}: текст в ней не такой, как в примере - исправь его.")
         elif i < len(want) and line_shape(w) == line_shape(g) and len(
@@ -7609,12 +8291,26 @@ def compare_example(unit, sandbox, task, run, number):
                        "она печатает.")
         else:
             fix.append(f"Эту строку печатает строка {line_no}. Посмотри, откуда берётся то, что она печатает.")
+    if line_no and i >= len(got):       # такой print в программе есть, но до него не дошло
+        fix.append(f"Её должна напечатать строка {line_no}, но программа до неё не дошла - проверь if перед ней.")
+    no_program = program_missing(unit) if i >= len(got) and not line_no else None
+    if no_program:                      # лаба 12 «Большие буквы»: функция есть, а ввода, вызова и print под ней нет
+        fix.append(no_program[0])
+        line_no = no_program[1]
     if not line_no:     # строку никто не напечатал (функция ещё пустая): находка - у def задачи, то есть в её ячейке
-        own_def = next((unit.funcs[name] for name in task.get("funcs", []) if name in unit.funcs), None)
+        own_def = (expected_printer(unit, r, i) if i >= len(got) else None) or \
+            next((unit.funcs[name] for name in task.get("funcs", []) if name in unit.funcs), None)
         line_no = own_def.lineno if own_def is not None else (unit.tree.body[0].lineno if unit.tree.body else 0)
         if own_def is not None and i >= len(got):
-            fix.append(f"Эту строку должна напечатать функция {own_def.name} (строка {line_no}) - она пока печатает "
-                       "меньше, чем нужно.")
+            if is_empty(own_def):
+                fix.append(f"Эту строку должна напечатать функция {own_def.name} (строка {line_no}), а она пока пустая - "
+                           "напиши её.")
+            else:
+                fix.append(f"Эту строку должна напечатать функция {own_def.name} (строка {line_no}) - она пока "
+                           "печатает меньше, чем нужно.")
+                tops = r.get("out_tops") or []
+                shown = sum(1 for t in tops if tops and t == tops[-1])
+                fix += total_steps(unit, own_def, w, shown) or []
     f = add(3, "✗", unit.file, line_no, f"{title}{with_in}: строка {i + 1} вывода не как в примере", fix,
             "Лектор сверяет вывод с примером буква в букву.", kind="example", key=f"example:{unit.cell}:{number}")
     return False
@@ -7741,7 +8437,10 @@ def shift_finding(unit, task, want, got, i, printed, shape):
     w = want[i]
     before = f"после «{got[i - 1]}» " if i > 0 else ""
     fix = [f"Не хватает строки «{w}»: у тебя {before}сразу «{got[i]}».", f"    ожидалось: {w}", f"    у тебя:    {got[i]}"]
-    fn = next((unit.funcs[name] for name in task.get("funcs", []) if name in unit.funcs), None)
+    near = [stmt_at(unit, printed[k]) for k in (i, i - 1) if 0 <= k < len(printed) and printed[k]]
+    fn = next((unit.funcs[function_of(st, unit.parent)] for st in near if st is not None and
+               function_of(st, unit.parent) in unit.funcs), None) or \
+        next((unit.funcs[name] for name in task.get("funcs", []) if name in unit.funcs), None)
     line_no = printed[i] if i < len(printed) and printed[i] else 0
     label = re.match(r"^(.*\S:)\s*-?\d+(?:\.\d+)?$", w)
     zero = zero_if(fn) if fn is not None else None
@@ -7761,14 +8460,15 @@ def shift_finding(unit, task, want, got, i, printed, shape):
 
 
 def find_print_line(unit, text):
-    """Строка с print, который, вероятно, печатает этот текст (по первому слову)."""
+    """Строка с print, который печатает этот текст: по началу строки до первого числа («К оплате: 6 евро» - «К
+    оплате:») или по первому слову, если оно не короче трёх букв."""
+    start = re.match(r"\s*([^\d{]*)", text).group(1).strip()
     word = re.match(r"\s*([^\s:]+)", text)
-    if not word:
-        return 0
-    for node in ast.walk(unit.tree):
-        if isinstance(node, ast.Call) and call_name(node) == "print":
-            seg = segment(unit, node)
-            if word.group(1) in seg:
+    for piece in (start, word.group(1) if word else ""):
+        if len(piece) < 3:
+            continue
+        for node in ast.walk(unit.tree):
+            if isinstance(node, ast.Call) and call_name(node) == "print" and piece in segment(unit, node):
                 return node.lineno
     return 0
 
@@ -8753,6 +9453,7 @@ def static_checks(unit, ctx):
     safely(check_misc, unit, ctx)
     safely(check_loop_shadows_param, unit)
     safely(check_signature_args, unit)
+    safely(check_unfinished, unit)
     safely(check_return_in_loop, unit)
     safely(check_lost_update, unit)
     safely(check_len_numbering, unit)
@@ -8813,8 +9514,8 @@ def static_checks(unit, ctx):
 
 def drop_echoes():
     """Одна причина - одна находка: «нет return в конце» не нужен, если return уже стоит в цикле этой функции."""
-    loops = {(f["file"], f["key"].split(":", 1)[1]) for f in FOUND if f.get("kind") == "retloop"}
-    FOUND[:] = [f for f in FOUND if not (f.get("kind") in ("noreturn-end", "specnone") and
+    loops = {(f["file"], f["key"].split(":", 1)[1]) for f in FOUND if f.get("kind") in ("retloop", "shadow")}
+    FOUND[:] = [f for f in FOUND if not (f.get("kind") in ("noreturn-end", "specnone", "unfinished") and
                                          (f["file"], f["key"].split(":", 1)[1]) in loops)]
     whole = [(f["file"], int(f["key"].split(":")[1]), int(f["key"].split(":")[2])) for f in FOUND
              if f.get("key", "").startswith("emptyiter-full:")]
@@ -9451,7 +10152,7 @@ def run_checks(ask=False):
     SPY_CACHE.clear()                       # тему Spyder читать заново: её могли сменить
     for store in (FOUND, PASSED, NOTES, BROKEN, TOP_NOTES):
         store.clear()
-    for store in (SOURCES, CELLS, ORDER, MODULES, OTHER_CELLS, CRASH_AT, CELL_CRASH, CELL_FACTS, ORAL_CELLS):
+    for store in (SOURCES, CELLS, ORDER, MODULES, OTHER_CELLS, CRASH_AT, CELL_CRASH, CELL_FACTS, ORAL_CELLS, EXPLAINED):
         store.clear()
     here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
     path = FILE
