@@ -28,7 +28,7 @@ JOURNAL = None   # журнал времени (check_журнал.txt): None - 
 import ast, builtins, contextlib, copy, difflib, importlib, importlib.machinery, importlib.util, io, json, keyword, os
 import re, shutil, subprocess, sys, tempfile, textwrap, time, tokenize, traceback, types
 
-VERSION = "26.12.2026-1"
+VERSION = "26.12.2026-2"
 SELF_NAMES = {"check.py", "check_pl3.py", "check_pl4.py"}
 TEMPLATE_FILES = {"veranstaltungsverwaltung.py", "studierendenverwaltung.py", "hausverwaltung.py", "mastermind.py",
                   "bruchrechner.py", "events_lib.py", "students_lib.py", "rent_lib.py"}
@@ -6026,6 +6026,13 @@ def type_mix_fix(file, line_no, emsg):
             fn = next((f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and
                        f.lineno <= line_no <= f.end_lineno), None)
             names = [a.arg for a in fn.args.args] if fn is not None else []
+            if isinstance(node, ast.BinOp):     # total * percent / 100, а в total пришёл список: len() от этого не нужен
+                came = [n.id for n in ast.walk(node) if isinstance(n, ast.Name) and n.id in names]
+                return (f"{seg} - {word}, а не число", [
+                    ("Знак * со списком повторяет его, а не умножает числа. " if isinstance(node.op, ast.Mult) and cont == "list"
+                     else "") + (f"Значит, {word} пришёл в {' или '.join(came)}. Найди, где вызывают {fn.name}(...), и передай "
+                                 "туда число." if came else f"Проверь, в какой переменной здесь {word}: нужно число.")],
+                        None, None, node)
             if isinstance(node, ast.Name) and node.id in names and \
                     sig_kind(declared_types(file, fn)[0][names.index(node.id)] or "") == "number":
                 # СР2-6: discount(prices) при discount: float -> float - чинить надо вызов, а не эту строку
@@ -6033,6 +6040,11 @@ def type_mix_fix(file, line_no, emsg):
                         [f"Эта строка верна: {fn.name} по сигнатуре получает число. Ошибка там, где {fn.name} "
                          f"вызывают: туда передают {word}. Найди вызов {fn.name}(...) и передай число."],
                         None, None, node)
+            if cont == "dict" and isinstance(node, ast.Name) and node.id in names:     # сигнатуры нет: виноват вызов или строка?
+                return (f"{seg} - {word}, а не число",
+                        [f"В {seg} пришёл весь словарь, а эта строка считает с ним как с числом. Если {seg} - число, ошибка там, "
+                         f"где вызывают {fn.name}(...): туда передали словарь. Если нужно, сколько в словаре записей, - это "
+                         f"len({seg})."], None, None, node)
             if op == "/" and same_len(num, seg):        # numbers / len(numbers): среднее - это сумма на длину
                 return (f"{seg} - {word}: делить можно число, а не {word}",
                         [f"Среднее - это сумма чисел, делённая на их количество. Сумму {word_gen} даёт sum({seg}):"],
@@ -6393,11 +6405,11 @@ def value_type(unit, scope, node, line_no, depth=0):
             names = [a.arg for a in scope.args.args]
             if node.id in names:
                 decl = declared_types(unit.file, scope)[0][names.index(node.id)]
-                how = used_as(scope, node.id)
+                how = used_as(unit, scope, node.id)
                 if decl and how and how != ("container" if decl in SIG_CONTAINERS else "number") and \
                         sent_kind(unit, scope, node.id, depth) != sig_kind(decl):
                     return None             # функция сама обращается с ним не по сигнатуре - об этом совет выше
-                return decl
+                return decl or sent_kind(unit, scope, node.id, depth)       # сигнатуры нет - по тому, что в него передают
         last = None
         for a in own_statements(scope):
             if isinstance(a, ast.Assign) and a.lineno < line_no and len(a.targets) == 1 and \
@@ -6421,7 +6433,7 @@ def sent_kind(unit, fn, name, depth):
     return kinds.pop() if len(kinds) == 1 else None
 
 
-def used_as(fn, name):
+def used_as(unit, fn, name, depth=0):
     """Как функция обращается с параметром name: «container» (len, for, [], append) или «number» (счёт, сравнение)."""
     for n in own_statements(fn):
         if isinstance(n, ast.Call) and call_name(n) in ("len", "sum", "sorted", "max", "min") and n.args and \
@@ -6431,9 +6443,19 @@ def used_as(fn, name):
             return "container"
         if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == name:
             return "container"
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and \
-                any(isinstance(a, ast.Name) and a.id == name for a in n.args) and n.func.id not in dir(builtins):
-            return "container"              # basket_sum(total): отдаёт его функции, которая ждёт список
+        at = next((k for k, a in enumerate(n.args) if isinstance(a, ast.Name) and a.id == name), None) if \
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id not in dir(builtins) else None
+        if at is not None:                  # отдаёт его другой функции: basket_sum(total) ждёт список, cost(price, days) - число
+            other = unit.funcs.get(n.func.id)
+            if other is fn:
+                continue
+            if other is None or at >= len(other.args.args) or depth > 2:
+                return "container"
+            decl = declared_types(unit.file, other)[0][at]
+            if decl in SIG_NUMBERS or decl in SIG_CONTAINERS:
+                return "number" if decl in SIG_NUMBERS else "container"
+            if decl is None:
+                return used_as(unit, other, other.args.args[at].arg, depth + 1) or "container"
     for n in own_statements(fn):
         if isinstance(n, (ast.BinOp, ast.Compare)) and any(isinstance(x, ast.Name) and x.id == name
                                                            for x in ast.iter_child_nodes(n)):
@@ -6469,10 +6491,183 @@ def unsplit_input(unit, scope, target, param, arg, call):
     return True
 
 
+PLACE = ("первом", "втором", "третьем", "четвёртом", "пятом", "шестом", "седьмом", "восьмом")
+TURN = ("первым", "вторым", "третьим", "четвёртым", "пятым", "шестым", "седьмым", "восьмым")
+SIG_WHOLE = {"list": "весь список", "dict": "весь словарь", "tuple": "весь кортеж", "set": "всё множество"}
+SIG_READY = {"number": "Нужно число, и оно уже посчитано", "list": "Нужен список, и он уже готов",
+             "dict": "Нужен словарь, и он уже готов", "tuple": "Нужен кортеж, и он уже готов",
+             "set": "Нужно множество, и оно уже готово", "str": "Нужен текст, и он уже готов"}
+
+
+def near_names(scope, call):
+    """Имена, у которых в строке вызова уже есть значение: параметры функции и переменные, заданные выше."""
+    names = params_of(scope) if isinstance(scope, ast.FunctionDef) else []
+    return list(dict.fromkeys(names + [n.id for n in own_statements(scope) if isinstance(n, ast.Name) and
+                                       isinstance(n.ctx, ast.Store) and n.lineno < call.lineno]))
+
+
+def record_text(scope, call, seg, got):
+    """Как в этом месте пишут одну запись из seg: bike (цикл for number, bike in bikes.items() вокруг вызова, bike =
+    bikes[number] выше) или bikes[number], если в функции так уже пишут. Не видно - None."""
+    near, found = near_names(scope, call), None
+    for n in own_statements(scope):
+        if isinstance(n, ast.For) and n.lineno < call.lineno <= n.end_lineno:
+            over, one = unparse(n.iter), n.target.id if isinstance(n.target, ast.Name) else None
+            if over == f"{seg}.items()" and isinstance(n.target, ast.Tuple) and len(n.target.elts) == 2 and \
+                    isinstance(n.target.elts[1], ast.Name):
+                return n.target.elts[1].id
+            if one and over in (seg, f"{seg}.values()"):
+                return f"{seg}[{one}]" if over == seg and got == "dict" else one
+        if isinstance(n, ast.Assign) and n.lineno < call.lineno and len(n.targets) == 1 and \
+                isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Subscript) and unparse(n.value.value) == seg:
+            return n.targets[0].id
+        if isinstance(n, ast.Subscript) and unparse(n.value) == seg and isinstance(n.slice, ast.Name) and n.slice.id in near:
+            found = unparse(n)
+    return found
+
+
+def field_kind(unit, field):
+    """Вид поля записи по данным в файле ({51: {"price": 8.0}}): number, str, ...; «?» - поле есть, вида не видно; None -
+    такого поля в записях нет."""
+    for d in ast.walk(unit.tree):
+        for k, v in zip(d.keys, d.values) if isinstance(d, ast.Dict) else ():
+            if isinstance(k, ast.Constant) and k.value == field:
+                return sig_kind(value_type(unit, unit.tree, v, v.lineno) or "?")
+    return None
+
+
+def known_kind(unit, scope, call, name, kinds=None):
+    """Вид переменной name в строке вызова: из запуска (kinds), а без него - если виден из кода. Иначе None."""
+    if kinds is not None:
+        return kinds.get(name)
+    t = value_type(unit, scope, ast.Name(name, ast.Load()), call.lineno)
+    return sig_kind(t) if t else None
+
+
+def counted_value(unit, scope, call, arg, want, kinds=None):
+    """Переменная нужного вида, которую выше вызова уже посчитали из этого же значения: summe = basket_sum(prices) или summe += p
+    в цикле по prices. Или None."""
+    seg, out = unparse(arg), []
+    for n in own_statements(scope):
+        if isinstance(n, ast.Assign) and n.lineno < call.lineno and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and \
+                isinstance(n.value, ast.Call) and any(unparse(x) == seg for x in n.value.args):
+            out.append((n.lineno, n.targets[0].id))
+        if isinstance(n, ast.For) and n.end_lineno < call.lineno and unparse(n.iter) == seg and isinstance(n.target, ast.Name):
+            out += [(a.lineno, a.target.id) for a in ast.walk(n) if isinstance(a, ast.AugAssign) and isinstance(a.op, ast.Add) and
+                    isinstance(a.target, ast.Name) and any(isinstance(x, ast.Name) and x.id == n.target.id for x in ast.walk(a.value))]
+    return next((name for _, name in sorted(out, reverse=True) if want and known_kind(unit, scope, call, name, kinds) == want), None)
+
+
+def field_quote(unit, node):
+    """Кавычка для имени поля: внутри f"..." - одинарная, внутри f'...' - двойная (Python 3.11 тех же самых там не примет)."""
+    host = inside(node, unit.parent, (ast.JoinedStr,))
+    return "'" if host is not None and re.match(r'(?i)[rf]+"', segment(unit, host)) else '"'
+
+
+def call_text(file, call, node):
+    """Аргумент так, как он записан в файле (с родными кавычками), и можно ли заменить его в строке вызова: (текст, да/нет)."""
+    line = source_line(file, call.lineno)
+    text = line[char_col(line, node.col_offset):char_col(line, node.end_col_offset)]
+    if node.lineno == node.end_lineno == call.lineno and text.replace("'", '"').replace(" ", "") == \
+            unparse(node).replace("'", '"').replace(" ", ""):
+        return text, True
+    return unparse(node), False
+
+
+def fit_argument(unit, scope, target, call, i, want, got, kinds=None, value=None):
+    """Что передать на месте i вместо неподходящего значения: (как это написать, фраза для «Как исправить») или None.
+    want - какой вид нужен (number, list, ...), None - сигнатуры нет; got - какой пришёл. kinds и value известны только после
+    запуска: вид каждой переменной в строке вызова и само значение."""
+    params = params_of(target)
+    param, seg, turn = params[i], call_text(unit.file, call, call.args[i])[0], cap(TURN[min(i, len(TURN) - 1)])
+    passed = {unparse(a) for a in call.args}
+    k = known_kind(unit, scope, call, param, kinds)
+    if param not in passed and param in near_names(scope, call) and (k == want if k and want else kinds is None or k is not None):
+        return param, (f"{turn} идёт {param}, а у тебя там {seg}:" if len(params) > 1 and len(seg) <= 30 else
+                       f"{turn} идёт {param} - передай {param}:" if len(params) > 1 else f"Передай {param}:")
+    if want == got or param in passed:          # discount(percent, prices): percent есть, но стоит не на своём месте
+        return None
+    ready = counted_value(unit, scope, call, call.args[i], want, kinds)
+    if ready and ready not in passed:           # summe = basket_sum(prices), а передают prices
+        return ready, f"{SIG_READY[want]}: {ready}. Передай {ready}:"
+    quote, field = field_quote(unit, call), field_kind(unit, param)
+    record = seg if isinstance(value, dict) and param in value else record_text(scope, call, seg, got) \
+        if got in ("dict", "list") and field and (want is None or field in (want, "?")) else None
+    if record:                                  # cost(bikes, days), а price - поле записи
+        text = f"{record}[{quote}{param}{quote}]"
+        return text, f"{param} - это поле записи, а одна запись здесь - {record}. Передай {text}:"
+    if want and isinstance(scope, ast.FunctionDef):
+        used = {n.id for n in own_statements(scope) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        idle = [p for p in params_of(scope) if p not in used]
+        if len(idle) == 1 and known_kind(unit, scope, call, idle[0], kinds) in (None, want):
+            return idle[0], (f"Параметр {idle[0]} в {scope.name} ещё нигде не используется - скорее всего, здесь нужен "
+                             "он:")
+    return None                                 # просто «переменная нужного вида» - уже догадка: это бывает и счётчик
+
+
+def right_order(unit, scope, target, call, types, have=None):
+    """Значения те, но стоят не по порядку: они же в верном порядке - узлы. Иначе None. have - виды значений из запуска (тогда
+    годится и одно имя: show(2, rooms) при def show(rooms, nights))."""
+    args, params = call.args, params_of(target)
+    if len(args) < 2 or len(args) != len(params) or call.keywords or any(isinstance(a, ast.Starred) for a in args):
+        return None
+    names = [a.id if isinstance(a, ast.Name) else "" for a in args]
+    if names != params and sorted(names) == sorted(params):
+        return [args[names.index(p)] for p in params]
+    need, live = [sig_kind(t) if t else None for t in types], have is not None
+    have = have or [sig_kind(value_type(unit, scope, a, call.lineno) or "") or None for a in args]
+    for i, want in enumerate(need):
+        for j, kind in enumerate(have):
+            if i != j and (want in SIG_CONTAINERS and kind == want and have[i] not in (None, want) or
+                           live and names[j] == params[i] and names[i] != params[i]):
+                order = [k for k in range(len(args)) if k != j]
+                order.insert(i, j)              # словарь - на своё место, остальные - в том же порядке
+                if all(have[k] is None or w is None or have[k] == w for k, w in zip(order, need)):
+                    return [args[k] for k in order]
+    return None
+
+
+def add_wrong_argument(unit, scope, target, call, i, want, got, made, why=""):
+    """Находка «функции передали не то» - на строке вызова: что она ждёт на этом месте, что получает и готовая строка."""
+    params, arg, line = params_of(target), call.args[i], source_line(unit.file, call.lineno)
+    a, b = char_col(line, arg.col_offset), char_col(line, arg.end_col_offset)
+    seg, whole = call_text(unit.file, call, arg)
+    ready = made and whole
+    what = (SIG_WHOLE if isinstance(arg, ast.Name) and want not in SIG_CONTAINERS else SIG_WORD).get(got, SIG_WORD[got])
+    place = f" на {PLACE[min(i, len(PLACE) - 1)]} месте" if len(params) > 1 else ""
+    need = f"{SIG_WORD[want]} {params[i]}" if want else params[i]
+    turn = TURN[min(i, len(TURN) - 1)]
+    there = next((k for k, x in enumerate(call.args) if k != i and unparse(x) == params[i]), None)
+    if made:
+        step = made[1] if ready else made[1].rstrip(":") + "."
+    elif there is not None:                     # discount(percent, prices)
+        step = f"{params[i]} идёт {turn}, а у тебя стоит {TURN[min(there, len(TURN) - 1)]}."
+    else:
+        word = "нужно одно" if want == "number" else "нужно" if want in (None, "set") else "нужен"
+        step = cap(f"{turn} {word}" if len(params) > 1 else word) + f" {need}, а не {what}."
+    add(3, "✗", unit.file, call.lineno,
+        f"{target.name} ждёт{place} {need}, а получает {what}" + (f" {seg}" if len(seg) <= 30 else ""),
+        [f"Сравни вызов с заголовком: def {target.name}({', '.join(params)}). {step}"], why, kind="sigarg",
+        key=f"sigarg:{target.name}:{call.lineno}", node=arg, before=line.strip() if ready else None,
+        after=(line[:a] + made[0] + line[b:]).strip() if ready else None)
+
+
+def add_wrong_order(unit, target, call, order, i):
+    """Находка «значения стоят не по порядку»: порядок - как в def."""
+    line, params = source_line(unit.file, call.lineno), params_of(target)
+    a, b = char_col(line, call.args[0].col_offset), char_col(line, call.args[-1].end_col_offset)
+    ready = all(call_text(unit.file, call, x)[1] for x in call.args)
+    add(3, "✗", unit.file, call.lineno, f"в вызове {target.name} значения стоят не по порядку",
+        [f"Сравни вызов с заголовком: def {target.name}({', '.join(params)}). Порядок должен быть тот же: сначала "
+         f"{', потом '.join(params)}" + (":" if ready else ".")], kind="sigarg", key=f"sigarg:{target.name}:{call.lineno}",
+        node=call.args[i], before=line.strip() if ready else None,
+        after=(line[:a] + ", ".join(call_text(unit.file, call, x)[0] for x in order) + line[b:]).strip() if ready else None)
+
+
 def check_signature_args(unit):
-    """СР2-6: d = discount(prices), а по сигнатуре discount: float -> float в неё приходит сумма (число), а не список.
-    Функция написана по сигнатуре - ✗ на вызове с готовой строкой; переписана под список - совет: работает, но не по
-    спецификации (на КР за это снимают)."""
+    """СР2-6: d = discount(prices), а по сигнатуре discount: float -> float в неё приходит сумма (число), а не список. СР2-8:
+    cost(bike["price"], bikes) вместо days. Функция написана по сигнатуре - ✗ на вызове с готовой строкой; переписана под
+    список - совет: работает, но не по спецификации (на КР за это снимают)."""
     for scope in functions_in(unit.tree) + [unit.tree]:
         for call in own_statements(scope):
             if not isinstance(call, ast.Call) or call_name(call) not in unit.funcs:
@@ -6492,49 +6687,38 @@ def check_signature_args(unit):
                     continue
                 if not (dk in SIG_CONTAINERS or ak in SIG_CONTAINERS):
                     continue
-                line = source_line(unit.file, call.lineno)
-                a0, a1 = char_col(line, arg.col_offset), char_col(line, arg.end_col_offset)
-                seg = line[a0:a1] if arg.lineno == arg.end_lineno == call.lineno else unparse(arg)
-                sig_text = f"{target.name}: {' '.join(t or '?' for t in types)} -> " \
-                           f"{declared_types(unit.file, target)[1] or '?'}"
-                better = None               # summe = basket_sum(prices) - то, что обещает сигнатура
-                for a in own_statements(scope):
-                    if isinstance(a, ast.Assign) and a.lineno < call.lineno and len(a.targets) == 1 and \
-                            isinstance(a.targets[0], ast.Name) and a.targets[0].id != seg and \
-                            sig_kind(value_type(unit, scope, a.value, a.lineno) or "") == dk:
-                        uses = isinstance(a.value, ast.Call) and any(unparse(x) == seg for x in a.value.args)
-                        if better is None or uses or a.lineno > better[0].lineno and not better[1]:
-                            better = (a, uses)
-                name = better[0].targets[0].id if better else None
-                how = used_as(target, params[i])
+                seg, how = segment(unit, arg), used_as(unit, target, params[i])
                 if how == ("container" if ak in SIG_CONTAINERS else "number"):
+                    ready = counted_value(unit, scope, call, arg, dk)
+                    sig_text = f"{target.name}: {' '.join(t or '?' for t in types)} -> " \
+                               f"{declared_types(unit.file, target)[1] or '?'}"
                     add(5, "!", unit.file, call.lineno,
                         f"{target.name} написана не по своей сигнатуре: в неё приходит {SIG_WORD[ak]}, а не "
                         f"{SIG_WORD[dk]}",
                         [f"По сигнатуре ({sig_text}) в {target.name} приходит {SIG_WORD[dk]}. А ты передаёшь {seg} - "
                          f"{SIG_WORD[ak]}, и внутри {target.name} работаешь с {params[i]} {SIG_WITH[ak]}. Работает, но "
                          f"не по спецификации - на КР за это снимают баллы. Как по сигнатуре: передай "
-                         + (f"{name} ({SIG_WORD[dk]})" if name else SIG_WORD[dk]) +
+                         + (f"{ready} ({SIG_WORD[dk]})" if ready else SIG_WORD[dk]) +
                          f", а внутри {target.name} считай с {params[i]} {SIG_WITH[dk]}."],
                         kind="sigarg", key=f"sigarg:{target.name}:{call.lineno}", node=arg)
-                else:
-                    fix = [f"Сигнатура {sig_text} обещает: в {target.name} приходит {SIG_WORD[dk]}, а не "
-                           f"{SIG_WORD[ak]}." + (f" Передай {name}:" if name else
-                                                 f" Передай {SIG_WORD[dk]} - его считают до вызова.")]
-                    if not name and ak == "number" and isinstance(scope, ast.FunctionDef) and \
-                            isinstance(arg, ast.Name) and arg.id in params_of(scope):
-                        up = unit.parent.get(call)      # summe = basket_sum(total) в discount: total - уже сумма
-                        var = up.targets[0].id if isinstance(up, ast.Assign) and len(up.targets) == 1 and \
-                            isinstance(up.targets[0], ast.Name) else None
-                        fix = [f"{target.name} ждёт {SIG_WORD[dk]}, а {seg} - уже готовое число: таким оно пришло в "
-                               f"{scope.name}. Этот вызов здесь не нужен" +
-                               (f": убери строку {call.lineno}, а дальше в {scope.name} пиши {seg} вместо {var}."
-                                if var and var != seg else f" - считай прямо с {seg}.")]
+                    continue
+                order = right_order(unit, scope, target, call, types)
+                made = fit_argument(unit, scope, target, call, i, dk, ak) if not order else None
+                if order:
+                    add_wrong_order(unit, target, call, order, i)
+                elif not made and ak == "number" and isinstance(scope, ast.FunctionDef) and isinstance(arg, ast.Name) and \
+                        arg.id in params_of(scope):     # summe = basket_sum(total) в discount: total - уже сумма
+                    up = unit.parent.get(call)
+                    var = up.targets[0].id if isinstance(up, ast.Assign) and len(up.targets) == 1 and \
+                        isinstance(up.targets[0], ast.Name) else None
                     add(3, "✗", unit.file, call.lineno,
-                        f"{target.name}({seg}): по сигнатуре {target.name} получает {SIG_WORD[dk]}, а {seg} - "
-                        f"{SIG_WORD[ak]}", fix, kind="sigarg", key=f"sigarg:{target.name}:{call.lineno}", node=arg,
-                        before=line.strip() if name else None,
-                        after=(line[:a0] + name + line[a1:]).strip() if name else None)
+                        f"{target.name} ждёт {SIG_WORD[dk]} {params[i]}, а получает число {seg}",
+                        [f"{seg} - уже готовое число: таким оно пришло в {scope.name}. Этот вызов здесь не нужен" +
+                         (f": убери строку {call.lineno}, а дальше в {scope.name} пиши {seg} вместо {var}."
+                          if var and var != seg else f" - считай прямо с {seg}.")],
+                        kind="sigarg", key=f"sigarg:{target.name}:{call.lineno}", node=arg)
+                else:
+                    add_wrong_argument(unit, scope, target, call, i, dk, ak, made)
 
 
 # ============================================================== модуль 3: спецификации и устройство тестов
@@ -11370,6 +11554,8 @@ def check_tests_runtime(unit, sandbox):
             kind="testfail", key=f"testfail:{x['line']}", span=text_span(unit.file, x["line"], word))
     for t, e in crashed[:4]:
         etype, emsg, line, func, _ = e
+        if argument_told(unit, line):           # тест упал внутри функции, которой передали не то: на вызове уже сказано
+            continue
         fix = [cap(hint_for(etype, emsg, "Посмотри строку, где упало, и переменные в ней.", unit, line)) + ".",
                f"Python пишет: {etype}: {emsg}"]
         case = none_case(unit, CRASH_AT.get(t.name, 0))
@@ -11914,12 +12100,12 @@ def check_cell_alone(unit, sandbox):
                 key=f"strindex:{unit.cell}:{line}", before=before, after=after)
             FOUND[:] = [f for f in FOUND if f.get("key") not in drop]
             return
-        if file == unit.file and argument_told(unit, line):
+        if file == unit.file and (argument_told(unit, line, r) or safely(argument_crash, unit, r, lambda text: run_code(
+                compile(text, unit.path, "exec"), {"__name__": "__main__", "__file__": unit.path}, sandbox,
+                inputs=cell_answerer(), files={unit.path} | {m.path for m in MODULES.values()}, limit=300000))):
             return
         own = class_crash(unit, r, etype, emsg, line) if unit.classes and file == unit.file else None
         mix = type_mix_fix(file, line, emsg) if etype == "TypeError" and not own else None
-        if mix and "по сигнатуре" in mix[0] and any(f.get("kind") == "sigarg" and f["sign"] == "✗" for f in FOUND):
-            return                      # вызов не того типа уже найден - с готовой строкой на самом вызове
         if mix:                         # лаба 12: new_numbers // 2 - делят список, а нужна длина
             title, fix, before, after, node = mix
             add(2, "✗", file, line, title, fix, f"Python упадёт здесь: {etype}: {emsg}." +
@@ -13028,13 +13214,13 @@ def compare_example(unit, sandbox, task, run, number):
         if (unit.file, line) in EXPLAINED or any(f["line"] == line and f["file"] == unit.file and f["level"] <= 3
                                                  for f in FOUND) or unfinished_crash(unit, r):
             return False
-        if argument_told(unit, line):
+        if argument_told(unit, line, r) or safely(argument_crash, unit, r, lambda text: run_code(
+                compile(text, unit.path, "exec"), {"__name__": "__main__", "__file__": unit.path}, sandbox, inputs=run["in"],
+                files={unit.path} | {m.path for m in MODULES.values()})):
             return False
         where = "без интернета" if offline else f"из задания (ввод: {shown_in})"
         own = class_crash(unit, r, etype, emsg, line) if unit.classes else None
         mix = type_mix_fix(unit.file, line, emsg) if etype == "TypeError" and not own else None
-        if mix and "по сигнатуре" in mix[0] and any(f.get("kind") == "sigarg" and f["sign"] == "✗" for f in FOUND):
-            return False
         if mix:                         # лаба 12: new_numbers // 2 - делят список, а нужна длина
             title_r, fix_r, before, after, node = mix
             add(2, "✗", unit.file, line, title_r, fix_r, f"На примере {where} программа падает здесь: {etype}: {emsg}.",
@@ -13759,6 +13945,9 @@ def runtime_finding(ctx, scenario, err, tmp):
         fix = ["Не вызывай main() (или пункт меню) изнутри функции: возврат в меню - это просто конец функции."]
     else:
         fix = [cap(ERROR_HINTS.get(short, f"Python пишет: {last}. Посмотри строку и переменные в ней.")) + "."]
+    unit = next((u for u in [ctx["prog"], *ctx["mods"].values()] if u.file == file), None)
+    if unit is not None and unit.tree is not None and short in ("TypeError", "AttributeError") and argument_told(unit, line):
+        return
     for f in FOUND:
         if f["file"] == file and line in f["lines"] and f["sign"] in ("✗", "!"):
             f["sign"], f["level"] = "✗", min(f["level"], 2)
@@ -14892,11 +15081,85 @@ def empty_argument(unit, r):
     return next(((e["call"], p, e["name"]) for p, v in zip(names, e.get("vals", [])) if v in ("[]", "{}", "()", "''")), None)
 
 
-def argument_told(unit, line_no):
-    """Функция упала, потому что ей передали не то, и про этот вызов уже сказано (строка из input вместо списка)."""
+def argument_told(unit, line_no, r=None):
+    """Функция упала, потому что ей передали не то, и про этот вызов уже сказано (строка из input вместо списка, словарь
+    вместо числа). r - запуск: вызов мог быть и на несколько функций выше места падения."""
     fn = next((f for f in unit.funcs.values() if f.lineno <= line_no <= f.end_lineno), None)
-    return fn is not None and any(f["kind"] in ("unsplit", "sheetvalue") and f["file"] == unit.file and
-                                  f["key"].startswith(f"{f['kind']}:{fn.name}:") for f in FOUND)
+    rows = {n for _, n in r.get("chain", [])} if r else set()
+    return any(f["kind"] in ("unsplit", "sheetvalue", "sigarg") and f["sign"] == "✗" and f["file"] == unit.file and
+               (f["kind"] == "sigarg" and f["line"] in rows or
+                fn is not None and f["key"].startswith(f"{f['kind']}:{fn.name}:")) for f in FOUND)
+
+
+def value_kind(value):
+    """Вид значения после запуска - теми же словами, что и в сигнатуре: number, list, dict, tuple, set, str. Или None."""
+    return next((k for t, k in ((bool, "number"), (int, "number"), (float, "number"), (list, "list"), (dict, "dict"),
+                                (tuple, "tuple"), (set, "set"), (str, "str")) if type(value) is t), None)
+
+
+def argument_crash(unit, r, again):
+    """Функция упала не из-за своей ошибки: ей передали не то (в days - весь словарь), а заранее, по сигнатуре, этого не видно.
+    Находка - на строке вызова. again(текст программы) - повторный запуск: с готовой строкой это падение должно пропасть.
+    True - находка сделана."""
+    if not r["error"] or r.get("exc") is None:
+        return False
+    frames, tb = [], r["exc"].__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename == unit.path:
+            frames.append((tb.tb_frame, tb.tb_lineno))
+        tb = tb.tb_next
+    (etype, emsg), crash = r["error"][:2], tuple(r["error"][2:4])
+    fn = unit.funcs.get(frames[-1][0].f_code.co_name) if len(frames) > 1 else None
+    if fn is None or not fn.lineno <= frames[-1][1] <= fn.end_lineno:
+        return False
+    suspects = params_of(fn)
+
+    def helps(call, was):
+        """Готовая строка последней находки проверена запуском: этого падения больше нет. Иначе находку убираем."""
+        line, fixed = source_line(unit.file, call.lineno), FOUND[-1]["after"]
+        lines = unit.source.split("\n")
+        lines[call.lineno - 1] = line[:indent_of(line)] + (fixed or "")
+        then = again("\n".join(lines)) if fixed else None
+        if then is not None and (not then["error"] or tuple(then["error"][2:4]) != crash):
+            FOUND[-1]["why"] = f"Python пишет: {etype}: {emsg} (строка {crash[0]}, в функции {crash[1]})."
+            return True
+        del FOUND[was:]
+        return False
+    for (frame, _), (up, row) in zip(frames[:0:-1], frames[-2::-1]):        # от упавшей функции вверх по вызовам
+        scope = unit.tree if up.f_code.co_name == "<module>" else unit.funcs.get(up.f_code.co_name)
+        calls = [c for c in own_statements(scope) if isinstance(c, ast.Call) and call_name(c) == fn.name and
+                 c.lineno <= row <= c.end_lineno] if scope is not None else []
+        if len(calls) != 1 or calls[0].keywords or any(isinstance(a, ast.Starred) for a in calls[0].args):
+            return False
+        call, params, passed_on, was = calls[0], params_of(fn)[:len(calls[0].args)], [], len(FOUND)
+        changed = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        types = declared_types(unit.file, fn)[0]
+        need = [sig_kind(t) if t else None for t in types][:len(params)]
+        have = [None if p in changed else value_kind(frame.f_locals.get(p)) for p in params]    # что пришло на самом деле
+        if etype not in ("TypeError", "AttributeError") and not any(n and h and n != h for n, h in zip(need, have)):
+            return False
+        order = right_order(unit, scope, fn, call, types, have) if len(have) == len(params_of(fn)) else None
+        if order:
+            at = next(i for i, (x, y) in enumerate(zip(call.args, order)) if x is not y)
+            add_wrong_order(unit, fn, call, order, at)
+            if helps(call, was):
+                return True
+        kinds = {k: value_kind(v) for k, v in up.f_locals.items()}
+        given = params_of(scope) if scope is not unit.tree else []
+        for i, param in enumerate(params):
+            if param not in suspects or have[i] is None or unparse(call.args[i]) == param and param not in given:
+                continue                        # имена совпали: вызов верный, ошибка в самой функции
+            made = fit_argument(unit, scope, fn, call, i, need[i], have[i], kinds, frame.f_locals.get(param))
+            if made:
+                add_wrong_argument(unit, scope, fn, call, i, need[i], have[i], made)
+                if helps(call, was):
+                    return True
+            elif isinstance(call.args[i], ast.Name) and call.args[i].id in given:
+                passed_on.append(call.args[i].id)       # это значение пришло сюда таким же: смотрим вызов выше
+        if not passed_on:
+            return False
+        fn, suspects = scope, passed_on
+    return False
 
 
 ORDINAL = ("", "первое", "второе", "третье", "четвёртое", "пятое", "шестое", "седьмое")
