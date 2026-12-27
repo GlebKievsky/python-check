@@ -28,7 +28,7 @@ JOURNAL = None   # журнал времени (check_журнал.txt): None - 
 import ast, builtins, contextlib, copy, difflib, importlib, importlib.machinery, importlib.util, io, json, keyword, os
 import re, shutil, subprocess, sys, tempfile, textwrap, time, tokenize, traceback, types
 
-VERSION = "26.12.2026-2"
+VERSION = "27.12.2026-1"
 SELF_NAMES = {"check.py", "check_pl3.py", "check_pl4.py"}
 TEMPLATE_FILES = {"veranstaltungsverwaltung.py", "studierendenverwaltung.py", "hausverwaltung.py", "mastermind.py",
                   "bruchrechner.py", "events_lib.py", "students_lib.py", "rent_lib.py"}
@@ -2023,12 +2023,17 @@ def check_names(unit, ctx):
                      f"начале функции (под docstring и проверками):"] + [f"    {pad}{x}" for x in rows],
                     "Программа упадёт с NameError, когда дойдёт сюда.", kind="name", key=f"name:{key}", node=node)
                 continue
+            if record_mixup(unit, node, fn, known, fn.body, f"Имени {node.id} в функции {fn.name} нет: программа упадёт с NameError.", params):
+                continue
             fix, before, after = name_fix(unit, ctx, fn, node, others)
             add(2, "✗", unit.file, node.lineno, f"переменной {node.id} нет{where_fn}", fix,
                 "Функция видит только свои параметры и то, что создала сама. Программа упадёт с NameError, когда "
                 "дойдёт сюда.", kind="name", key=f"name:{key}", node=node, before=before, after=after)
             continue
-        near = close_name(node.id, unit.top | set(own_names))
+        head = inside(node, unit.parent, (ast.For,))        # for figure in figures: имя круга цикла - не опечатка в имени списка
+        circle = {n.id for n in ast.walk(head.target) if isinstance(n, ast.Name)} if head is not None and any(
+            n is node for n in ast.walk(head.iter)) else set()
+        near = close_name(node.id, (unit.top | set(own_names)) - circle)
         fix = [f"Опечатка? Есть похожее имя {near} - пиши так же."] if near else \
             [f"Перед этой строкой задай {node.id} (например, {node.id} = ...)."]
         add(2, "✗", unit.file, node.lineno, f"имя {node.id} нигде не задано", fix,
@@ -3348,6 +3353,11 @@ def check_keys(ctx):
                         records.add(t.value.id)
     if not record_keys:
         return
+    for u in units:                             # student[number] = {...}, а student - только имя из цикла: описка, весь словарь - students
+        stored = [n for n in ast.walk(u.tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
+        in_for = {id(x) for n in ast.walk(u.tree) if isinstance(n, ast.For) for x in ast.walk(n.target)}
+        taken = {n.arg for n in ast.walk(u.tree) if isinstance(n, ast.arg)}
+        records -= {n.id for n in stored if id(n) in in_for} - {n.id for n in stored if id(n) not in in_for} - taken
     for u in units:
         for node in ast.walk(u.tree):
             if not (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and
@@ -3394,13 +3404,19 @@ def check_keys(ctx):
                     key=f"recdict:{base}:{key}", node=node, before=line.strip(), after=fixed.strip())
             elif isinstance(node.value, ast.Name) and base in records and key in record_keys:
                 one = base[:-1] if base.endswith("s") else "record"
+                number = known_number(u, fn.body, base, node.lineno, params_of(fn)) if fn is not None and \
+                    inside(node, u.parent, (ast.For,)) is None else None
+                same = [n for n in ast.walk(stmt_of(u, node)) if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and
+                        n.value.id == base and n.lineno == node.lineno and isinstance(n.slice, ast.Constant) and n.slice.value in record_keys]
+                before, after = swap_same(u, [n.value for n in same], f"{base}[{number}]") if number and same else (None, None)
                 add(2, "✗", u.file, node.lineno, f"{base}[\"{key}\"]: {base} - словарь ВСЕХ записей (ключи - номера), "
                     f"а \"{key}\" - поле ОДНОЙ записи",
+                    [f"Поле берут у одной записи. Её номер здесь - {number}:"] if after else
                     [f"Сначала возьми запись этого номера, потом её поле:", f"    {one} = {base}[number]",
                      f"    ... {one}[\"{key}\"] ...",
-                     f"В цикле: for number in {base}: {one} = {base}[number] - и дальше всё из {one}."],
+                     f"В цикле запись даёт .items(): for number, {one} in {base}.items(): - и дальше всё из {one}."],
                     "Программа упадёт с KeyError: такого ключа среди номеров нет.", kind="recdict",
-                    key=f"recdict:{base}:{key}", node=node)
+                    key=f"recdict:{base}:{key}", node=node, before=before, after=after)
             elif key not in created:
                 near = close_name(key, created | record_keys, 0.6) or next(
                     (k for k in created | record_keys if k.lower() == key.lower()), None)
@@ -3479,6 +3495,18 @@ def check_key_as_record(unit):
             if not (isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == var and
                     isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)):
                 continue
+            if any(f["key"] == f"numbers:{loop.lineno}" and f["file"] == unit.file for f in FOUND):
+                break                           # уже предложено for number, student in students.items(): с ним строка верна
+            if given is None and one_of(var, source) and isinstance(loop.iter, ast.Name) and not any(
+                    isinstance(x, ast.Subscript) and isinstance(x.value, ast.Name) and x.value.id == source for x in ast.walk(loop)):
+                head = source_line(unit.file, loop.lineno)          # for student in students: имя сразу задумано как запись
+                add(2, "✗", unit.file, loop.lineno, f"for по словарю {source} даёт только номера, а не записи",
+                    ["Номер и запись вместе даёт .items():"], f"Сейчас {var} - это номер, например {int_keyed(unit).get(source, [101])[0]}. У номера нет "
+                    f"полей, и {var}[\"{n.slice.value}\"] упадёт: TypeError.", kind="keyrec", key=f"numbers:{loop.lineno}", node=loop.iter,
+                    before=head.strip(), after=re.sub(r"\bfor\s+.*?:", f"for {free_number(unit, scope, source)}, {var} in {source}.items():", head, count=1).strip())
+                FOUND[-1]["covers"] = {x.lineno for b in loop.body for x in ast.walk(b) if isinstance(x, ast.Name) and x.id == var}
+                EXPLAINED.update((unit.file, k) for k in FOUND[-1]["covers"])
+                break
             line = source_line(unit.file, n.lineno)
             rec = given or record_var(loop, source, var)
             fixed = re.sub(r"(?<![\w.\]])" + re.escape(var) + r"(?=\[[\"'])", rec or f"{source}[{var}]", line)
@@ -4215,6 +4243,8 @@ def check_dead_code(unit):
             for i, st in enumerate(body[:-1]):
                 if isinstance(st, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
                     nxt = body[i + 1]
+                    if isinstance(nxt, ast.FunctionDef) and params_of(nxt)[:1] == ["self"]:
+                        break                   # следующий метод класса оказался внутри этого: дело в отступе, о нём скажет p7_classes
                     word = {ast.Return: "return", ast.Raise: "raise", ast.Break: "break", ast.Continue: "continue"}[type(st)]
                     if isinstance(st, (ast.Break, ast.Continue)) and shifted_jump(unit, body, i, word):
                         break
@@ -4641,7 +4671,7 @@ def check_branch_vars(unit):
                     for n in ast.walk(st):
                         if not (isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)):
                             continue
-                        if n.id in own or n.id in outside_assigned or hasattr(builtins, n.id):
+                        if n.id in own or n.id in outside_assigned or hasattr(builtins, n.id) or (unit.file, n.lineno, n.id) in CLASS_SPOTS:
                             continue
                         donors = [k for k, names in made.items() if k != key and n.id in names]
                         if not donors:
@@ -4650,10 +4680,20 @@ def check_branch_vars(unit):
                         donor_body = next(b for k, b, _ in branches if k == donor)
                         origin = next((x for st2 in donor_body for x in ast.walk(st2) if isinstance(x, ast.Assign) and
                                        any(isinstance(t, ast.Name) and t.id == n.id for t in x.targets)), None)
-                        fix = [f"Посчитай {n.id} здесь, из текущей записи."]
+                        if origin is None:      # имя из for number, parcel in ...: в другом пункте цикл шёл по нему
+                            origin = next((x for st2 in donor_body for x in ast.walk(st2) if isinstance(x, ast.For) and
+                                           any(isinstance(t, ast.Name) and t.id == n.id for t in ast.walk(x.target))), None)
+                        why = f"Имя {n.id} появляется только в {'цикле пункта' if isinstance(origin, ast.For) else 'пункте'} «{donor}»" + (
+                            f" (строка {origin.lineno})." if origin is not None else ".")
+                        if record_mixup(unit, n, scope, own | outside_assigned, body, why):
+                            own = own | {n.id}
+                            continue
+                        fix = [f"Посчитай {n.id} здесь, из текущей записи." if not isinstance(origin, ast.For) else
+                               f"Там {n.id} - это имя из цикла. Здесь задай его заново, до этой строки."]
                         loop = inside(n, unit.parent, (ast.For,))
-                        if origin is not None and loop is not None:
-                            expr = segment(unit, origin.value)
+                        origin_value = getattr(origin, "value", None)
+                        if origin_value is not None and loop is not None:
+                            expr = segment(unit, origin_value)
                             adapted = adapt_to_loop(unit, expr, loop)
                             pad = " " * stmt_of(unit, n).col_offset
                             fix = [f"Посчитай {n.id} прямо здесь, из записи этого круга цикла. Над строкой "
@@ -4789,7 +4829,7 @@ def side_effects(fn, funcs=None, seen=None):
                 while isinstance(base, (ast.Subscript, ast.Attribute)):
                     base = base.value
                 if isinstance(base, ast.Name) and base.id in params and base is not t:
-                    out.append(f"меняет {base.id}")
+                    out.append("меняет объект" if base.id == "self" else f"меняет {base.id}")
         if isinstance(n, ast.Global):
             out.append("меняет глобальные")
     seen = []
@@ -6872,7 +6912,7 @@ def effects_text(effects, style):
         return ", ".join(effects)
     words = {"печатает": "Ausgabe auf der Konsole", "спрашивает input": "Eingabe von der Konsole",
              "пишет файл": "schreibt eine Datei", "случайность": "Zufallszahlen"}
-    return ", ".join(words.get(e, re.sub(r"^меняет (\w+)", r"ändert \1", e)) for e in effects)
+    return ", ".join(words.get(e, re.sub(r"^меняет (\w+)", r"ändert \1", e)) for e in effects).replace("ändert объект", "ändert das Objekt")
 
 
 def assertion_call(unit, node):
@@ -7076,15 +7116,45 @@ def param_label_typos(unit, doc_node, spec, params):
 def check_specs(unit):
     """У каждой функции - спецификация в docstring (как на лекциях 11-15 и на PL4) и она совпадает с кодом."""
     for fn in [n for n in unit.tree.body if isinstance(n, ast.FunctionDef)]:
-        if is_helper(fn.name):
-            continue
+        if not is_helper(fn.name):
+            spec_of_function(unit, fn)
+
+
+def stray_doc(unit, node):
+    """Спецификация написана, но стоит над def (над class): узел с этим текстом или None. Первая строка класса - это описание класса."""
+    up = unit.parent.get(node)
+    rows = next((b for b in (getattr(up, "body", None), getattr(up, "orelse", None)) if isinstance(b, list) and node in b), [])
+    k = rows.index(node) if node in rows else 0
+    st = rows[k - 1] if k else None
+    if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str)) or \
+            k == 1 and isinstance(up, ast.ClassDef):
+        return None
+    if isinstance(node, ast.ClassDef):
+        return st
+    words = r"(?mi)^\s*(Сигнатура|Параметры?|Результат|Предусловие|Побочн\w+ эффект\w*|Signatur|Parameter|Args|Returns)\b"
+    return st if re.search(words, st.value.value) else None
+
+
+def spec_of_function(unit, fn):
+    """Спецификация одной функции (или метода класса: про self в ней не пишут)."""
+    for fn in [fn]:
         pad = " " * (fn.body[0].col_offset if fn.body else fn.col_offset + 4)
         doc = ast.get_docstring(fn)
         params = [p for p in params_of(fn) if p != "self"]
+        own = isinstance(unit.parent.get(fn), ast.ClassDef)
+        above = stray_doc(unit, fn) if not doc else None
+        if above is not None:
+            a, b = above.lineno, above.end_lineno
+            add(6, "!", unit.file, a, f"спецификация {fn.name} стоит над def, а место ей под ним",
+                [f"Вырежи {'строки ' + str(a) + '-' + str(b) if b > a else 'строку ' + str(a)} и вставь сразу под строкой def {fn.name}(...), на один "
+                 "отступ (Tab) правее."], "Текст над def Python к функции не относит: help его не покажет.", kind="nospec", key=f"nospec:{fn.name}",
+                node=above)
+            continue
         if not doc:
-            add(6, "!", unit.file, fn.lineno, f"у функции {fn.name} нет спецификации",
+            add(6, "!", unit.file, fn.lineno, f"у {'метода' if own else 'функции'} {fn.name} нет спецификации",
                 [f"Сразу под строкой def {fn.name}(...) вставь спецификацию и допиши вместо ... (типы я угадал по "
                  "именам и вызовам - проверь):"] + ["    " + x for x in spec_template(fn, "", unit)],
+                "Спецификация класса - это его описание и спецификация каждого открытого метода." if own else
                 "На PL4 спецификация каждой функции - часть задания.", kind="nospec", key=f"nospec:{fn.name}",
                 span=text_span(unit.file, fn.lineno, fn.name))
             continue
@@ -7521,10 +7591,11 @@ def check_class_code(unit):
         known = (set(attrs) | set(sheet.get("attrs") or {})) - shared
         if init is not None:
             lost_in_init(unit, cls, init, attrs, known, shared)
+        able, seen = (all_methods(unit, cls), all_attrs(unit, cls)) if cls.bases else (methods, attrs)      # наследнику достались и чужие
         for m in methods.values():
             named_object(unit, cls, m)
-            bare_attributes(unit, cls, m, methods, known, init)
-            own_method_calls(unit, cls, m, methods, attrs)
+            bare_attributes(unit, cls, m, able, known | (set(seen) - set(attrs)) - shared, init)
+            own_method_calls(unit, cls, m, able, seen)
             sum_not_stored(unit, m, sheet)
             after_return(unit, m)
         same_name(unit, cls, methods, attrs)
@@ -7538,6 +7609,8 @@ def check_class_code(unit):
 def class_header(unit, cls):
     """class Person(name, age): - данные в заголовке класса."""
     bad = [b.id for b in cls.bases if isinstance(b, ast.Name) and b.id not in unit.top and not hasattr(builtins, b.id)]
+    if any(f["key"] == f"class:{unit.cell}:parent:{cls.name}" and f["file"] == unit.file for f in FOUND):
+        return                                  # о родителе в скобках уже сказано (p7_parents)
     if bad and not any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names) for n in unit.tree.body):
         line = source_line(unit.file, cls.lineno)
         class_add(unit, cls.lineno, f"в скобках после {cls.name} стоят данные, а им место в конструкторе",
@@ -7574,10 +7647,38 @@ def fallen_out(unit, cls, methods):
         if isinstance(fn, ast.FunctionDef) and params_of(fn)[:1] == ["self"] and fn.lineno > cls.lineno and fn.name not in methods and \
                 cls is max((c for c in unit.classes.values() if c.lineno < fn.lineno), key=lambda c: c.lineno, default=None):
             line = source_line(unit.file, fn.lineno).rstrip()
+            inner = next((st for st in fn.body if isinstance(st, ast.FunctionDef) and params_of(st)[:1] == ["self"]), None)     # следующий метод
+            last = max((st.end_lineno for st in fn.body if inner is None or st.lineno < inner.lineno), default=fn.lineno)
+            alone = fn.body[0].lineno == fn.lineno or fn.body[0].col_offset > cls.body[0].col_offset       # сдвинуто только само def
             class_add(unit, fn.lineno, f"метод {fn.name} стоит вне класса {cls.name}: не хватает отступа",
-                      [f"У def нет отступа, поэтому для класса такого метода нет. Выдели строки {fn.lineno}-{fn.end_lineno} и один раз нажми Tab:"],
+                      ["У def нет отступа, поэтому для класса такого метода нет. " + (
+                          "Поставь курсор в начало строки и нажми Tab:" if alone else
+                          f"Выдели строки {fn.lineno}-{last} и один раз нажми Tab:")],
                       key=f"outside:{fn.name}", node=fn, before=line, after="    " + line)
             return
+
+
+def strayed(unit, cls):
+    """Методы класса и его родителей, которые есть в ячейке, но из-за потерянного отступа стоят вне класса (о них сказал fallen_out)."""
+    out = set()
+    for c in [cls, *ancestors(unit, cls)]:
+        for fn in unit.tree.body:
+            if isinstance(fn, ast.FunctionDef) and params_of(fn)[:1] == ["self"] and fn.name not in methods_of(c) and \
+                    c is max((x for x in unit.classes.values() if x.lineno < fn.lineno), key=lambda x: x.lineno, default=None):
+                out |= {fn.name} | {st.name for st in fn.body if isinstance(st, ast.FunctionDef) and params_of(st)[:1] == ["self"]}
+    return out
+
+
+def crash_told(unit, line, text):
+    """Падение - следствие того, о чём уже сказано: метод потерял отступ или имя так и не получило значения (bus == Bus(10))."""
+    lost = re.search(r"^'(\w+)' object has no attribute '(\w+)'", text)
+    if lost and lost.group(1) in unit.classes:
+        return lost.group(2) in strayed(unit, unit.classes[lost.group(1)])
+    bare = re.search(r"^(\w+)\(\) takes no arguments", text)
+    if bare and bare.group(1) in unit.classes:
+        return "__init__" in strayed(unit, unit.classes[bare.group(1)])
+    name = re.search(r"^name '(\w+)' is not defined", text)
+    return bool(name) and (unit.file, line, name.group(1)) in CLASS_SPOTS
 
 
 def magic_twin(name):
@@ -8036,6 +8137,11 @@ def object_vars(unit):
     def last(name):
         return kinds[name][-1] if name in kinds else None
 
+    def one(v):                                 # Dog("Рекс") или bello - переменная, в которой уже лежит объект
+        if isinstance(v, ast.Name):
+            return last(v.id)[2] if last(v.id) and last(v.id)[1] == "obj" else None
+        return made(v)
+
     def box(v):                                 # events -> ("dict", "Event")
         k = last(v.id) if isinstance(v, ast.Name) else None
         return k if k and k[1] in ("dict", "list") else None
@@ -8045,9 +8151,11 @@ def object_vars(unit):
         if c:
             return "obj", c
         items = v.values if isinstance(v, ast.Dict) else v.elts if isinstance(v, (ast.List, ast.Tuple)) else []
-        classes = {made(x) for x in items}
+        classes = {one(x) for x in items}
         if len(classes) == 1 and None not in classes:
             return "dict" if isinstance(v, ast.Dict) else "list", classes.pop()
+        if len(classes) > 1 and None not in classes and common_class(unit, sorted(classes)):
+            return "dict" if isinstance(v, ast.Dict) else "list", common_class(unit, sorted(classes))
         if isinstance(v, ast.Dict) and any(isinstance(x, (ast.Dict, ast.Tuple, ast.List)) for x in items):
             return "rows", None
         if isinstance(v, (ast.Dict, ast.List)) and not items:
@@ -8066,8 +8174,10 @@ def object_vars(unit):
             for t in n.targets:
                 if isinstance(t, ast.Name):
                     put(t.id, n.lineno, *what(n.value), n)
-                elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and made(n.value):
-                    put(t.value.id, n.lineno, "dict", made(n.value), n)
+                elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and one(n.value):
+                    k = last(t.value.id)
+                    both = common_class(unit, [k[2], one(n.value)]) if k and k[1] == "dict" and k[2] in unit.classes else None
+                    put(t.value.id, n.lineno, "dict", both or one(n.value), n)
         elif isinstance(n, ast.For):
             it = n.iter
             way = it.func.attr if isinstance(it, ast.Call) and isinstance(it.func, ast.Attribute) else ""
@@ -8079,8 +8189,10 @@ def object_vars(unit):
                                not way and k[1] == "list" and not pair)
                 put(name, n.lineno, "loop" if whole else "other", k[2] if whole else None, n)
         elif isinstance(n.func, ast.Attribute) and n.func.attr == "append" and isinstance(n.func.value, ast.Name) and n.args and \
-                made(n.args[0]):
-            put(n.func.value.id, n.lineno, "list", made(n.args[0]), n)
+                one(n.args[0]):
+            k = last(n.func.value.id)
+            both = common_class(unit, [k[2], one(n.args[0])]) if k and k[1] == "list" and k[2] in unit.classes else None
+            put(n.func.value.id, n.lineno, "list", both or one(n.args[0]), n)
     return kinds
 
 
@@ -8146,7 +8258,7 @@ def check_class_use(unit):
         elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
             method_as_function(unit, n, kinds)
         elif isinstance(n, (ast.If, ast.While)) and isinstance(n.test, ast.Subscript) and holder(unit, kinds, n.test) and \
-                not {"__bool__", "__len__"} & set(methods_of(unit.classes[holder(unit, kinds, n.test)[0]])):
+                not {"__bool__", "__len__"} & set(all_methods(unit, unit.classes[holder(unit, kinds, n.test)[0]])):
             object_in_if(unit, n)
         elif isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load):
             object_attribute(unit, n, kinds)
@@ -8164,13 +8276,16 @@ def check_class_use(unit):
                       node=n.iter, before=before, after=after)
         if isinstance(n, ast.Call) and isinstance(n.func, (ast.Name, ast.Subscript)) and holder(unit, kinds, n.func):
             cls = unit.classes[holder(unit, kinds, n.func)[0]]
-            names = [f"{x}()" for x in methods_of(cls) if not x.startswith("__")]
-            if "__call__" not in methods_of(cls):
+            names = [f"{x}()" for x in all_methods(unit, cls) if not x.startswith("__")]
+            if "__call__" not in all_methods(unit, cls):
                 class_add(unit, n.lineno, f"после {segment(unit, n.func)} сразу скобки, а имени метода нет",
                           [f"Команда объекту: объект, точка, метод, скобки. У {cls.name} есть {names_text(names) if names else 'пока только данные'}."],
                           f"Иначе TypeError: '{cls.name}' object is not callable.", key=f"nomethod:{n.lineno}", node=n.func)
     text_keys(unit, kinds)
     numbers_only(unit, kinds)
+    other_object(unit, kinds)
+    same_object_twice(unit)
+    class_twice(unit)
     object_lost(unit, kinds)
     answer_as_text(unit, kinds)
     double_calls(unit, kinds)
@@ -8181,6 +8296,8 @@ def check_class_use(unit):
 
 def wrong_case(unit, call, name):
     """person("Курт", 20) при class Person: большие и маленькие буквы - разные имена."""
+    if call.func.id in sheet_classes(unit) and name not in sheet_classes(unit):
+        return
     before, after = swap_node(unit, call.func, name)
     class_add(unit, call.lineno, f"класс называется {name}, а здесь написано {call.func.id}",
               ["Большие и маленькие буквы Python различает. Пиши имя так же, как в строке с class:"],
@@ -8227,12 +8344,24 @@ def constructor_call(unit, call):
     methods = methods_of(cls)
     sheet = sheet_classes(unit).get(cls.name) or {}
     init = methods.get("__init__")
+    if "__init__" in strayed(unit, cls):
+        return                                  # конструктор есть, но потерял отступ: уже сказано
     if call.args and isinstance(call.args[0], ast.Name) and call.args[0].id == "self":
         drop_self(unit, call)
         return
     if any(isinstance(a, ast.Starred) for a in call.args) or call.keywords or any(magic_twin(n) == "__init__" for n in methods):
         return
     given = len(call.args)
+    boss = owner_of(unit, cls, "__init__") if init is None and cls.bases else None
+    if boss is not None and boss is not cls and not sheet.get("init"):
+        first = methods_of(boss)["__init__"]
+        need, spare = params_of(first)[1:], len(first.args.defaults)
+        if params_of(first)[:1] == ["self"] and not (first.args.vararg or first.args.kwarg) and not len(need) - spare <= given <= len(need):
+            class_add(unit, call.lineno, f"{cls.name}: в скобках {given} {plural(given, 'значение', 'значения', 'значений')}, а конструктор ждёт {len(need)}",
+                      [f"Своего __init__ у {cls.name} нет, работает родительский, из {boss.name}: он ждёт {', '.join(need) or 'пустые скобки'}. "
+                       f"Нужны другие значения - напиши в {cls.name} свой __init__ и позови в нём super().__init__({', '.join(need)})."],
+                      f"Иначе TypeError: {boss.name}.__init__() получит не столько значений.", key=f"args:{cls.name}", node=call)
+        return
     if init is None and (cls.bases or cls.decorator_list):
         return                                  # конструктор достался от родителя или его пишет dataclass
     if init is None:
@@ -8271,7 +8400,11 @@ def constructor_call(unit, call):
         title = f"{cls.name}: в скобках {given} {plural(given, 'значение', 'значения', 'значений')}, а конструктор ждёт {len(ps)}"
         text = f"В заголовке __init__ после self {'стоит' if len(ps) == 1 else 'стоят'} {names_text(ps) if ps else 'пусто'}. Каждому " \
                "значению в скобках нужен свой параметр."
-    if sheet.get("sample") and (want is None or len(want) != len(ps) or given < len(ps)):
+    kin = next((c.name for c in ancestors(unit, cls) + heirs_of(unit, cls) if "__init__" in methods_of(c) and
+                len(params_of(methods_of(c)["__init__"])) - 1 == given), None) if given > len(ps) else None
+    if kin:                                     # Parcel(name, weight, hours): столько значений ждёт наследник
+        text += f" Столько значений ждёт {kin}: нужен он?"
+    if sheet.get("sample") and (want is None or len(want) != len(ps) or given < len(ps) or sheet.get("parent")):
         text += f" По листу: {sheet['sample']}."
     old = next((f for f in FOUND if f["key"] == f"class:{unit.cell}:args:{cls.name}" and f["file"] == unit.file), None)
     if old is not None:
@@ -8349,13 +8482,18 @@ def object_attribute(unit, n, kinds):
             rows_not_objects(unit, n, rows)
         return
     cls = unit.classes[who[0]]
-    methods, attrs = methods_of(cls), attrs_of(cls)
+    methods, attrs = (all_methods(unit, cls), all_attrs(unit, cls)) if cls.bases else (methods_of(cls), attrs_of(cls))
     sheet = sheet_classes(unit).get(cls.name) or {}
+    strange = foreign_base(unit, cls)
     if who[1] is not None and who[1][1] == "loop" and isinstance(n.value, ast.Name) and n.attr in methods:
         stale_loop_object(unit, n, who[1])
     if n.attr not in methods and call is None and (hidden(n.attr) or n.attr not in attrs and "__" + n.attr in (
-            set(attrs) | set(sheet.get("attrs") or {}))) and not cls.bases:
+            set(attrs) | set(sheet.get("attrs") or {}))) and not strange:
         shut_outside(unit, n, cls, kinds)       # kurt.__age, kurt.age: данные закрыты
+        return
+    if n.attr not in methods and call is None and strange is False and (boss := next((c for c in ancestors(unit, cls) if (
+            n.attr if hidden(n.attr) else "__" + n.attr) in attrs_of(c)), None)) is not None and n.attr not in attrs:
+        shut_outside(unit, n, boss, kinds)      # anna.__name: закрыто у родителя
         return
     if n.attr in methods:
         if special(methods[n.attr]):
@@ -8369,15 +8507,23 @@ def object_attribute(unit, n, kinds):
             before, after = swap_node(unit, call, f"{text}.{n.attr}")
             class_add(unit, n.lineno, f"{n.attr} - атрибут, скобки ему не нужны", ["Скобки ставят только после методов:"],
                       "Иначе TypeError: ... object is not callable.", key=f"attrcall:{n.lineno}", node=call, before=before, after=after)
-    elif not hasattr(object, n.attr) and not cls.bases:
-        unknown_attribute(unit, n, cls, methods, attrs, sheet, call)
+    elif not hasattr(object, n.attr) and not strange:
+        lower = next((h for h in heirs_of(unit, cls) if n.attr in methods_of(h)), None)
+        if lower is None:
+            unknown_attribute(unit, n, cls, methods, attrs, sheet, call)
+        elif who[1] is None or who[1][1] == "obj":      # bello.jump(): метод есть только у наследника
+            class_add(unit, n.lineno, f"у {cls.name} нет {n.attr}: этот метод есть только у {lower.name}",
+                      [f"{text} создан как {cls.name}, а о наследниках родитель не знает. Нужен {n.attr} - создавай объект класса {lower.name}."],
+                      f"Иначе AttributeError: '{cls.name}' object has no attribute '{n.attr}'.", key=f"unknown:{cls.name}:{n.attr}", node=n)
 
 
 def unknown_attribute(unit, n, cls, methods, attrs, sheet, call):
     """.introduse(), .Name: такого в классе нет."""
+    if sum(isinstance(x, ast.ClassDef) and x.name == cls.name for x in unit.tree.body) > 1:
+        return                                  # две версии класса: в прежней это имя могло быть
     if any(isinstance(x, ast.FunctionDef) and x.name == n.attr for x in ast.walk(cls)) or n.attr in (sheet.get("methods") or {}) or \
-            n.attr in (sheet.get("attrs") or {}):
-        return                                  # метод сдвинут внутрь __init__ или ещё не написан: скажут другие проверки
+            n.attr in (sheet.get("attrs") or {}) or n.attr in strayed(unit, cls):
+        return                                  # метод сдвинут внутрь __init__, потерял отступ или ещё не написан: скажут другие проверки
     if any(isinstance(x, ast.Attribute) and isinstance(x.ctx, ast.Store) and x.attr == n.attr for x in ast.walk(unit.tree)):
         return                                  # kurt.age = 20 в программе: атрибут создали снаружи
     have = [x for x in list(methods) + list(attrs) if not x.startswith("__")]
@@ -8423,7 +8569,7 @@ def method_without_call(unit, n, cls, m, text):
     if any(f["line"] == n.lineno and f["file"] == unit.file and f"class:{unit.cell}:nocall:" in f["key"] and
            f".{n.attr}(" in (f.get("after") or "") for f in FOUND):
         return                                  # print(kurt.get_name, kurt.get_age): первая находка исправила обе
-    for other, mm in methods_of(cls).items():   # второй метод без скобок в этой же строке
+    for other, mm in all_methods(unit, cls).items():    # второй метод без скобок в этой же строке
         if after and other != n.attr and len(params_of(mm)) == 1 and not other.startswith("__") and not special(mm):
             after = re.sub(rf"(?<![\w.]){re.escape(text)}\.{re.escape(other)}(?![\w(])", f"{text}.{other}()", after)
     key = f"nocall:{cls.name}:{n.attr}"
@@ -8643,9 +8789,78 @@ def numbers_only(unit, kinds):
         number = "number" if name != "number" else "key"
         line = source_line(unit.file, loop.lineno)
         before, after = line.strip(), re.sub(r"\bfor\s+.*?:", f"for {number}, {name} in {box}.items():", line, count=1).strip()
+        CLASS_SPOTS.update((unit.file, n.lineno, n.id) for st in loop.body for n in ast.walk(st) if isinstance(n, ast.Name) and n.id == number)
         class_add(unit, loop.lineno, f"for по словарю {box} даёт только номера, а не объекты",
                   [f"Номер и объект вместе даёт .items(). Тогда и печатать можно оба: print({number}, {name}):"],
                   f"Сейчас {name} - это 1, 2, 3, а не {cls.name}.", key=f"numbers:{loop.lineno}", node=loop.iter, before=before, after=after)
+
+
+def other_object(unit, kinds):
+    """for figure in figures: print(rectangle.area()) или parcels[1].cost(): строка берёт не тот объект, до которого дошёл цикл."""
+    for loop in [n for n in ast.walk(unit.tree) if isinstance(n, ast.For) and inside(n, unit.parent, (ast.ClassDef,)) is None]:
+        names = {x.id for x in ast.walk(loop.target) if isinstance(x, ast.Name)}
+        mine = next(((x, k[2]) for x in names for k in kinds.get(x, []) if k[1] == "loop" and k[3] is loop), None)
+        if mine is None or mine[1] not in unit.classes:
+            continue
+        name = mine[0]
+        source = loop.iter.func.value if isinstance(loop.iter, ast.Call) and isinstance(loop.iter.func, ast.Attribute) else loop.iter
+        box = source.id if isinstance(source, ast.Name) else None
+        inner = {n.id for st in loop.body for n in ast.walk(st) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        inside_box = {e.id for n in ast.walk(unit.tree) if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and
+                      n.targets[0].id == box and isinstance(n.value, (ast.List, ast.Tuple, ast.Dict))
+                      for e in (n.value.values if isinstance(n.value, ast.Dict) else n.value.elts) if isinstance(e, ast.Name)}
+        for call in sorted((n for st in loop.body for n in ast.walk(st) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)),
+                           key=lambda n: (n.lineno, n.col_offset)):
+            base, host = call.func.value, stmt_of(unit, call)
+            if isinstance(base, ast.Name):
+                k = kind_at(kinds, base.id, base)
+                alien = base.id not in names | inner and k and k[1] == "obj" and (k[2] == mine[1] or base.id in inside_box)
+            else:                               # parcels[1].cost() или parcels[number].cost(), а number - не из этого цикла
+                alien = isinstance(base, ast.Subscript) and isinstance(base.value, ast.Name) and base.value.id == box and not (
+                    names_loaded(base.slice) & (names | inner)) and (isinstance(base.slice, (ast.Constant, ast.Name)))
+            part = host.test if isinstance(host, (ast.If, ast.While)) else host
+            if not alien or isinstance(host, ast.For) or names_loaded(part) & {name}:
+                continue
+            what = segment(unit, base)
+            before, after = swap_node(unit, base, name)
+            class_add(unit, call.lineno, f"в цикле сейчас {name}, а строка берёт {what}",
+                      [f"{what} на каждом круге один и тот же. Нужен тот объект, до которого дошёл цикл:"],
+                      "Иначе для всех объектов получится одно и то же.", key=f"otherobject:{call.lineno}", names=(base.id,) if isinstance(base, ast.Name) else (),
+                      node=base, before=before, after=after)
+            return
+
+
+def same_object_twice(unit):
+    """rectangle = Rectangle(3, 4), rectangle = Rectangle(10, 2), figures = [rectangle, square, rectangle]: первый объект пропал."""
+    made = [n for n in ast.walk(unit.tree) if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Call) and
+            isinstance(n.value.func, ast.Name) and n.value.func.id in unit.classes]
+    for st in [n for n in ast.walk(unit.tree) if isinstance(n, ast.Assign) and isinstance(n.value, (ast.List, ast.Tuple, ast.Dict))]:
+        items = [e for e in (st.value.values if isinstance(st.value, ast.Dict) else st.value.elts) if isinstance(e, ast.Name)]
+        for name in dict.fromkeys(e.id for e in items):
+            same = [e for e in items if e.id == name]
+            born = sorted((n for n in made if n.targets[0].id == name and n.lineno < st.lineno), key=lambda n: n.lineno)
+            if len(same) != 2 or len(born) != 2 or st.lineno != st.end_lineno or f"{name}2" in unit.source:
+                continue
+            first, second = born
+            pad = " " * second.col_offset
+            row = swap_node(unit, same[-1], f"{name}2")[1]
+            class_add(unit, second.lineno, f"эта строка заменяет {name} из строки {first.lineno}: первый объект пропал",
+                      [f"Имя одно, и объект в нём один. Поэтому в списке дважды лежит {segment(unit, second.value)}. Дай второму своё имя:",
+                       f"    {pad}{name}2 = {segment(unit, second.value)}", f"    {pad}{(row or '').strip()}"], key=f"samename:{name}", node=second)
+            return
+
+
+def class_twice(unit):
+    """Два класса с одним именем в одной ячейке: работает последний, а разбирать программу над ним бессмысленно."""
+    rows = {}
+    for st in unit.tree.body:
+        if isinstance(st, ast.ClassDef):
+            rows.setdefault(st.name, []).append(st)
+    for name, both in rows.items():
+        if len(both) > 1:
+            add(4, "!", unit.file, both[-1].lineno, f"класс {name} написан дважды: в строках {both[0].lineno} и {both[-1].lineno}",
+                ["Python запоминает последний. Оставь в ячейке один, а старый удали."] if unit.cell else
+                ["Python запоминает последний. Оставь один, а старый удали."], kind="class", key=f"class:{unit.cell}:classtwice:{name}", node=both[-1])
 
 
 def object_lost(unit, kinds):
@@ -8760,7 +8975,7 @@ def printed_objects(unit, kinds):
             who = holder(unit, kinds, a) if isinstance(a, (ast.Name, ast.Subscript)) else None
             cls = unit.classes[who[0]] if who else None
             if cls is None or cls.bases or "__str__" in methods_of(cls) or "__repr__" in methods_of(cls) or \
-                    any(magic_twin(n) == "__str__" for n in methods_of(cls)):
+                    any(magic_twin(n) == "__str__" for n in methods_of(cls)) or "__str__" in strayed(unit, cls):
                 continue
             sheet = sheet_classes(unit).get(cls.name) or {}
             if sheet and ([x for x in sheet["attrs"] if x not in attrs_of(cls)] or [x for x in sheet["methods"] if x not in methods_of(cls)]):
@@ -9010,11 +9225,14 @@ def class_twin(name, have, fits, alone):
 
 
 def missing_class(unit, want, sheet, classes, task):
-    have = [c for c in unit.classes if c not in classes]
+    have = [c for c in unit.classes if c not in classes and c not in (task.get("given_classes") or {})]
     near = next((c for c in have if c.lower() == want.lower() or close_name(want, [c])), None) or \
         (have[0] if len(have) == 1 and len(classes) == 1 else None)
     first = unit.tree.body[0].lineno if unit.tree.body else 0
     if near:
+        for n in ast.walk(unit.tree):           # Student(...) в программе: имя верное, неверно оно в строке class
+            if isinstance(n, ast.Name) and n.id == want:
+                CLASS_SPOTS.add((unit.file, n.lineno, want))
         cls = unit.classes[near]
         line = source_line(unit.file, cls.lineno)
         rows = sorted({n.lineno for n in ast.walk(unit.tree) if isinstance(n, ast.Name) and n.id == near})
@@ -9038,6 +9256,15 @@ def missing_class(unit, want, sheet, classes, task):
         for n in ast.walk(unit.tree):
             if isinstance(n, ast.Name) and n.id == want:
                 CLASS_SPOTS.add((unit.file, n.lineno, want))
+    boss = unit.classes.get(sheet.get("parent"))
+    if sheet.get("parent"):
+        if boss is None or not used and any(f["file"] == unit.file and f["key"] == f"class:{unit.cell}:next:{boss.name}" for f in FOUND):
+            return                              # сначала родитель
+        note = (sheet.get("about") or {}).get("__init__")
+        class_add(unit, boss.end_lineno, f"класса {want} в ячейке ещё нет",
+                  [f"{boss.name} готов. Теперь под ним наследник - {want}" + (f": {note}" if note else "") + ". Первые строки:"] +
+                  heir_start(sheet, want), key=f"noclass:{want}", level=4)
+        return
     class_add(unit, first, f"класса {want} в ячейке ещё нет",
               [f"Начни с него. Что в нём должно быть, сказано в таблице листа. Первые строки:", f"    class {want}:",
                f"        def __init__(self, {', '.join(sheet['init'])}):", "            ..."] if sheet["init"] else
@@ -9059,6 +9286,11 @@ def next_method(unit, cls, need, sheet):
     """Класс написан не до конца: следующий метод и что о нём сказано в листе."""
     name = need[0]
     note = (sheet.get("about") or {}).get(name)
+    if name == "__init__" and sheet.get("parent"):
+        class_add(unit, cls.lineno, f"класс {cls.name} ещё не дописан: нет __init__",
+                  [f"Сейчас работает конструктор {sheet['parent']}, а ему нужны другие значения. По листу объект создают так: {sheet['sample']}. "
+                   f"Начало:"] + heir_start(sheet, cls.name), level=3, key=f"next:{cls.name}")
+        return
     params = ["other"] if name in OPERATORS else (sheet["methods"].get(name) or {}).get("params", []) if name != "__init__" else sheet["init"]
     head = f"def {name}({', '.join(['self'] + list(params))}):"
     many = f"класс {cls.name} ещё не дописан: нет {names_text(need)}"
@@ -9087,7 +9319,9 @@ def check_class_sheet(unit):
 def check_class_run(unit, sandbox, profile):
     task = task_for(unit, profile)
     if task and task.get("objects") and unit.classes:
-        check_objects(unit, sandbox, task)
+        fine = check_objects(unit, sandbox, task) if not task.get("class_tests") else False     # чужой класс - после тестов
+        if fine and any(c.get("parent") for c in task["classes"].values()) and not class_trouble(unit):
+            check_heir_program(unit, sandbox, task)
 
 
 # -------------------------------------------------------------- проверка объекта по шагам
@@ -9141,19 +9375,27 @@ def check_objects(unit, sandbox, task):
     bad = next((i for i, x in enumerate(res) if not step_ok(x)), None)
     if bad is None:
         if len(res) == len(steps):
-            names = names_text(task["classes"])
-            PASSED.append(f"{quoted(task['title'])}: класс {names} работает по листу")
-            CELL_FACTS.setdefault(unit.cell, []).append(f"класс {names} работает")
+            names = list(task["classes"] or dict.fromkeys(s["cls"] for s in steps))
+            works = f"класс{'ы' if len(names) > 1 else ''} {names_text(names)} работа{'ют' if len(names) > 1 else 'ет'}"
+            PASSED.append(f"{quoted(task['title'])}: {works} по листу")
+            CELL_FACTS.setdefault(unit.cell, []).append(works)
         return True
     step, value, shown, broken = res[bad]
+    if step.get("do") == "":
+        return True                             # не запустились сами определения: о падении скажет запуск ячейки
     cls = unit.classes[step["cls"]] if step.get("cls") in unit.classes else next(iter(unit.classes.values()))
     line = step.get("ask") or step.get("shows") or step.get("do")
     path = [x[0].get("do") or x[0].get("ask") or x[0].get("shows") for x in res[:bad]]
     path = [p for p, x in zip(path, res) if "do" in x[0] or x[0].get("move")]      # только то, что меняет объект
     name = re.search(r"\.(\w+)\(", line)
-    m = methods_of(cls).get(name.group(1) if name else "__str__" if line.startswith("print") else "")
+    able = all_methods(unit, cls)
+    m = able.get(name.group(1) if name else "__str__" if line.startswith("print") else "")
     moved = [re.search(r"\.(\w+)\(", p) for p in path] if not step.get("move") and "ask" in step else []
-    m = methods_of(cls).get(moved[-1].group(1), m) if moved and moved[-1] else m      # спросили число, а испортил его прошлый вызов
+    m = able.get(moved[-1].group(1), m) if moved and moved[-1] else m      # спросили число, а испортил его прошлый вызов
+    if cls.bases and m is not None and owner_of(unit, cls, m.name) is not None:
+        cls = owner_of(unit, cls, m.name)       # ошибка в методе, который достался от родителя, - исправлять у родителя
+    boss = next((c for c in ancestors(unit, cls) if m.name in methods_of(c)), None) if m is not None and cls.bases else None
+    ready = [f"Обычную часть уже умеет {boss.name}: super().{m.name}()."] if boss is not None and not super_uses(unit, m) else []
     where = m or cls
     try_it = ["Проверь сам в консоли:"] + [f"    {p}" for p in path]
     if broken:
@@ -9184,7 +9426,7 @@ def check_objects(unit, sandbox, task):
         made = str_text(unit, m, want, shown)
         if made:
             row, note, before, after = made
-            class_add(unit, row, f"{line} печатает не то, что в листе", [f"    по листу: {want}", f"    у тебя:   {got}", note], key="step",
+            class_add(unit, row, f"{line} печатает не то, что в листе", [f"    по листу: {want}", f"    у тебя:   {got}", *ready, note], key="step",
                       before=before, after=after, level=3)
             return False
     if wrong_start(unit, cls, title, step):
@@ -9213,7 +9455,8 @@ def check_objects(unit, sandbox, task):
                   before=before, after=after, level=3)
         FOUND[-1]["why"] = "Проверить можно так: " + "; ".join(path + [line]) + "."
     else:
-        class_add(unit, where.lineno, title, ([step["why"]] if step.get("why") else []) + steps_shown, "", key="step", node=where, level=3)
+        class_add(unit, where.lineno, title, ([" ".join([step["why"], *ready])] if step.get("why") else ready) + steps_shown, "", key="step", node=where,
+                  level=3)
     return False
 
 
@@ -9953,6 +10196,12 @@ def shut_outside(unit, n, cls, kinds):
         class_add(unit, n.lineno, title, ["Закрытые данные программа спрашивает у объекта через его метод" + (":" if not extra else ".")] +
                   extra, why, key=key, node=n, before=line.strip() if not extra else None, after=fixed.strip() if not extra else None)
         return
+    ready = own_answer(unit, n, cls, text)
+    if ready:                                   # parcel.__weight * 2 - это уже считает cost
+        node, new = ready
+        before, after = swap_node(unit, node, new)
+        class_add(unit, n.lineno, title, ["Это значение уже считает метод класса, спроси его:"], why, key=key, node=n, before=before, after=after)
+        return
     if shown and "__str__" in methods_of(cls) and len({segment(unit, x.value) for x in same}) == 1 and not getters.get(name):
         keep, put = [], False                   # print(number, f"{scooter.__title}: ..."): номер остаётся
         for a in stmt.value.args:
@@ -9973,6 +10222,23 @@ def shut_outside(unit, n, cls, kinds):
     class_add(unit, n.lineno, title, [f"Программа спрашивает закрытые данные через метод. Такого метода в классе ещё нет, допиши:",
                                       f"    {pad}def {make}(self):", f"    {pad}    return self.{first}",
                                       f"Потом здесь: {text}.{make}()."], why, key=key, node=n)
+
+
+def own_answer(unit, n, cls, text):
+    """parcel.__weight * 2 в программе, а метод cost возвращает self.__weight * 2: (что заменить, вызов метода) или None."""
+    top = n
+    while isinstance(unit.parent.get(top), ast.BinOp):
+        top = unit.parent[top]
+    if top is n:
+        return None
+    mine = re.sub(r"\s", "", segment(unit, top)).replace(re.sub(r"\s", "", text) + ".", "self.")
+    for m in methods_of(cls).values():
+        rets = [r for r in own_statements(m) if isinstance(r, ast.Return) and r.value is not None]
+        if len(params_of(m)) == 1 and not m.name.startswith("__") and len(rets) == 1:
+            both = re.sub(r"\s", "", segment(unit, rets[0].value))
+            if both == mine or "*".join(reversed(both.split("*"))) == mine:
+                return top, f"{text}.{m.name}()"
+    return None
 
 
 def shut_written(unit, n, cls, shut, text):
@@ -11080,6 +11346,1304 @@ def none_by_design(unit, line_no):
                         designed(unit.funcs[call_name(a.value)]):
                     return node.id, call_name(a.value)
     return None
+# ============================================================== родитель и наследник (лаба 18, PL5): super(), закрытые данные родителя
+def parent_of(unit, cls):
+    """Родитель, написанный в этой же ячейке (файле): узел класса или None."""
+    return next((unit.classes[b.id] for b in cls.bases if isinstance(b, ast.Name) and unit.classes.get(b.id) not in (None, cls)), None)
+
+
+def ancestors(unit, cls):
+    """Родитель, родитель родителя и так далее."""
+    out, cur = [], parent_of(unit, cls)
+    while cur is not None and cur is not cls and cur not in out:
+        out.append(cur)
+        cur = parent_of(unit, cur)
+    return out
+
+
+def all_methods(unit, cls):
+    """Методы класса вместе с теми, что достались от родителей: имя -> узел (свой важнее)."""
+    out = {}
+    for c in reversed([cls] + ancestors(unit, cls)):
+        out.update(methods_of(c))
+    return out
+
+
+def all_attrs(unit, cls):
+    """Атрибуты, которые видны внутри класса: свои и открытые родительские (закрытые родитель держит при себе)."""
+    out = {}
+    for c in reversed(ancestors(unit, cls)):
+        out.update((a, n) for a, n in attrs_of(c).items() if not hidden(a))
+    out.update(attrs_of(cls))
+    return out
+
+
+def owner_of(unit, cls, name):
+    """Класс, в котором написан метод name: сам класс или кто-то из родителей."""
+    return next((c for c in [cls] + ancestors(unit, cls) if name in methods_of(c)), None)
+
+
+def heirs_of(unit, cls):
+    return [c for c in unit.classes.values() if cls in ancestors(unit, c)]
+
+
+def foreign_base(unit, cls):
+    """Среди родителей есть класс не из этой ячейки (unittest.TestCase, Exception): что он умеет, отсюда не видно."""
+    return any(not (isinstance(b, ast.Name) and (b.id in unit.classes or b.id == "object")) for c in [cls] + ancestors(unit, cls) for b in c.bases)
+
+
+def common_class(unit, names):
+    """Ближайший общий класс объектов из одного списка: Rectangle для [Rectangle(3, 4), Square(5)]. Нет такого - None."""
+    lines = [[n] + [c.name for c in ancestors(unit, unit.classes[n])] for n in names]
+    return next((n for n in lines[0] if all(n in line for line in lines)), None) if lines else None
+
+
+def super_of(node):
+    """super() как узел вызова: True для super() и super(Student, self)."""
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "super"
+
+
+def super_uses(unit, m):
+    """Всё, что в методе сделано через super: [(вид, узел, имя метода)]. Вид: call - super().имя(...), name - super().имя без
+    скобок, bare - super() сам по себе, word - super.имя (забыты скобки у super)."""
+    out = []
+    for n in ast.walk(m):
+        up = unit.parent.get(n)
+        if isinstance(n, ast.Attribute) and super_of(n.value):
+            out.append(("call" if isinstance(up, ast.Call) and up.func is n else "name", n, n.attr))
+        elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "super":
+            out.append(("word", n, n.attr))
+        elif super_of(n) and not isinstance(up, ast.Attribute):
+            out.append(("bare", n, ""))
+    return sorted(out, key=lambda x: (x[1].lineno, x[1].col_offset))
+
+
+def check_parents(unit):
+    """Наследник: заголовок и порядок классов, super() в конструкторе и в методах, закрытые данные родителя, повтор его кода."""
+    task = sheet_task(unit) if unit.cell else None
+    if task and task.get("class_tests"):
+        copied_from_sheet(unit, task)
+    if lost_class_line(unit):
+        return
+    changed_given(unit)
+    for cls in sorted(unit.classes.values(), key=lambda c: c.lineno):
+        if parent_header(unit, cls) or parent_below(unit, cls) or super_in_init(unit, cls):
+            continue
+        if repeated_methods(unit, cls):
+            continue
+        for m in methods_of(cls).values():
+            if m.name != "__init__":
+                parent_call(unit, cls, m)
+        shut_parent(unit, cls)
+        bare_parent(unit, cls)
+    not_in_box(unit)
+    made_twice(unit)
+
+
+def lost_class_line(unit):
+    """В одном классе два __init__: между ними пропала строка class (вторым начинается следующий класс). True - сказано."""
+    for cls in unit.classes.values():
+        inits = [m for m in cls.body if isinstance(m, ast.FunctionDef) and m.name == "__init__"]
+        if len(inits) < 2:
+            continue
+        sheets = (sheet_task(unit) or {}).get("classes") or {}
+        want = next((n for n in sheets if n not in unit.classes), None)
+        second, line = inits[1], source_line(unit.file, inits[1].lineno)
+        if want:
+            boss = sheets[want].get("parent")
+            head = f"class {want}({boss}):" if boss else f"class {want}:"
+            class_add(unit, second.lineno, f"перед этой строкой не хватает строки с class {want}",
+                      [f"Сейчас всё, что ниже, попало в {cls.name}. Вставь над строкой {second.lineno}, без отступа:", f"    {head}"],
+                      f"У {cls.name} получилось два __init__, и работает только второй.", key="lostclass", node=second)
+        else:
+            class_add(unit, second.lineno, f"в классе {cls.name} два __init__, работает только последний",
+                      [f"Первый стоит в строке {inits[0].lineno}. Оставь один. Если второй - от другого класса, перед ним не хватает строки class."],
+                      key="lostclass", node=second)
+        return True
+    return False
+
+
+# -------------------------------------------------------------- заголовок
+def parent_header(unit, cls):
+    """class Student:, class Student(person):, class Student(name, age):, наследование наоборот. True - сказано."""
+    sheet = sheet_classes(unit).get(cls.name) or {}
+    want, line = sheet.get("parent"), source_line(unit.file, cls.lineno)
+    names = [b.id for b in cls.bases if isinstance(b, ast.Name)]
+    known = [b for b in names if b in unit.classes or b in unit.top or hasattr(builtins, b)]
+
+    def say_it(title, fix, new, why="", node=None):
+        after = re.sub(r"^(\s*class\s+\w+)\s*(\(.*\))?\s*:", lambda m: f"{m.group(1)}({new}):" if new else f"{m.group(1)}:", line, count=1)
+        class_add(unit, cls.lineno, title, [fix], why, key=f"parent:{cls.name}", names=names, node=node,
+                  span=text_span(unit.file, cls.lineno, cls.name), before=line.strip(), after=after.strip())
+        return True
+    turned = next((h for h in unit.classes.values() if (sheet_classes(unit).get(h.name) or {}).get("parent") == cls.name and h.name in names), None)
+    if turned is not None:                      # class Rectangle(Square):, а наследник - Square
+        return say_it(f"наследование наоборот: наследник здесь {turned.name}",
+                      f"В скобках пишут родителя. «{turned.name} - это тоже {cls.name}» верно, а наоборот - нет. Здесь скобки убери, а в "
+                      f"строке {turned.lineno} напиши class {turned.name}({cls.name}):", "")
+    if want and want in names and want not in unit.classes and want not in unit.top:
+        return parent_absent(unit, cls, want, line)
+    if want and want not in names:
+        if want not in unit.classes:
+            return parent_absent(unit, cls, want, line)
+        if not cls.bases:
+            return say_it(f"в заголовке {cls.name} нет родителя", f"По листу {cls.name} - наследник {want}: всё, что умеет {want}, он получает "
+                          "готовым. Родителя пишут в скобках:", want, f"Иначе у {cls.name} нет ни методов, ни данных {want}.")
+        if names and not known:
+            return say_it(f"в скобках после {cls.name} должен стоять родитель - {want}",
+                          "Данные нового объекта получает __init__, а в скобках после имени класса пишут, от кого он произошёл:"
+                          if len(names) > 1 or names[0].lower() != want.lower() else "Большие и маленькие буквы Python различает:", want,
+                          f"Иначе NameError: name '{names[0]}' is not defined.")
+        return say_it(f"родитель не тот: по листу {cls.name} - наследник {want}", "Родителя пишут в скобках:", want)
+    if not want and not cls.bases:              # без листа: super() есть, а родителя нет
+        used = next(((n, name) for m in methods_of(cls).values() for kind, n, name in super_uses(unit, m) if kind == "call" and
+                     (name == "__init__" and unit.parent[n].args or not hasattr(object, name))), None)
+        if used is None:
+            boss = parent_by_use(unit, cls)
+            return boss is not None and say_it(f"в заголовке {cls.name} нет родителя", f"{boss[1]} у {cls.name} не написан, он есть у {boss[0].name}. "
+                                               f"Если «{cls.name} - это тоже {boss[0].name}», родителя пишут в скобках:", boss[0].name,
+                                               f"Иначе {cls.name} ничего не получит от {boss[0].name}.")
+        node, name = used
+        able = [c for c in unit.classes.values() if c is not cls and cls not in ancestors(unit, c) and name in methods_of(c) and
+                (name != "__init__" or len(params_of(methods_of(c)[name])) - 1 == len(unit.parent[node].args))]
+        if len(able) == 1:
+            return say_it(f"в заголовке {cls.name} нет родителя", f"super() ищет родителя, а в строке class он не назван. Метод {name} есть у "
+                          f"{able[0].name}:" if name != "__init__" else "super() ищет родителя, а в строке class он не назван:", able[0].name,
+                          f"Иначе {cls.name} ничего не получит от {able[0].name}.")
+        return False
+    lost = next((b for b in names if b not in known), None)
+    if lost and not want and lost[:1].isupper() and not any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
+                                                            for n in unit.tree.body):
+        near = next((c for c in unit.classes if c != cls.name and (c.lower() == lost.lower() or close_name(lost, [c]))), None)
+        if near:
+            return say_it(f"класса {lost} нет, есть {near}", "Имя родителя пишут так же, как в строке с class:", near,
+                          f"Иначе NameError: name '{lost}' is not defined.")
+        return parent_absent(unit, cls, lost, line)
+    return False
+
+
+def parent_by_use(unit, cls):
+    """Файл без листа: phone = Smartphone("Анна"), phone.get_owner(), а get_owner есть только у класса Phone выше: (Phone, get_owner) или None."""
+    if PROFILE[0] is not None and unit.cell or "__init__" in methods_of(cls) or cls.decorator_list:
+        return None
+    made = {t.id: c.value for c in ast.walk(unit.tree) if isinstance(c, ast.Assign) and isinstance(c.value, ast.Call) and
+            isinstance(c.value.func, ast.Name) and c.value.func.id == cls.name for t in c.targets if isinstance(t, ast.Name)}
+    if not made:
+        return None
+    asked = [n.attr for n in ast.walk(unit.tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in made and
+             isinstance(unit.parent.get(n), ast.Call) and n.attr not in methods_of(cls) and not hasattr(object, n.attr)]
+    for name in asked:
+        able = [c for c in unit.classes.values() if c is not cls and c.lineno < cls.lineno and name in methods_of(c)]
+        init = methods_of(able[0]).get("__init__") if len(able) == 1 else None
+        if len(able) == 1 and (len(params_of(init)) - 1 if init is not None else 0) == len(next(iter(made.values())).args):
+            return able[0], name
+    return None
+
+
+def parent_absent(unit, cls, want, line):
+    """Родителя в ячейке нет совсем: его дают в листе, или его ещё не написали."""
+    task = sheet_task(unit) or {}
+    home = next((u for u in EVERY if u is not unit and u.tree is not None and want in u.classes), None)
+    for n in ast.walk(unit.tree):
+        if isinstance(n, ast.Name) and n.id == want:
+            CLASS_SPOTS.add((unit.file, n.lineno, want))
+    fix = f"Скопируй его с листа в начало этой ячейки, над классом {cls.name}. Каждая ячейка запускается отдельно." if \
+        want in (task.get("given_classes") or {}) else \
+        f"Он уже написан в ячейке {quoted(cell_name(home.cell))}: скопируй его в начало этой. Каждая ячейка запускается отдельно." if \
+        home is not None and home.cell else f"Родитель должен стоять выше наследника: сначала напиши класс {want}, под ним {cls.name}."
+    class_add(unit, cls.lineno, f"родителя {want} здесь нет", [fix], f"Иначе NameError: name '{want}' is not defined.",
+              key=f"parent:{cls.name}", names=(want,), span=text_span(unit.file, cls.lineno, want) or text_span(unit.file, cls.lineno, cls.name))
+    return True
+
+
+def parent_below(unit, cls):
+    up = parent_of(unit, cls)
+    if up is None or up.lineno < cls.lineno:
+        return False
+    class_add(unit, cls.lineno, f"класс {up.name} стоит ниже, а нужен уже здесь",
+              [f"Python читает файл сверху вниз и о {up.name} ещё не знает. Перенеси класс {up.name} (строки {up.lineno}-{up.end_lineno}) выше "
+               f"класса {cls.name}."], f"Иначе NameError: name '{up.name}' is not defined.", key=f"parent:{cls.name}", names=(up.name,),
+              span=text_span(unit.file, cls.lineno, up.name))
+    return True
+
+
+# -------------------------------------------------------------- super() в конструкторе
+def up_args(unit, cls, init, first):
+    """Что передать родителю: «name, age» - именами параметров этого ученика. Не догадаться - None. first - __init__ родителя."""
+    sheet = sheet_classes(unit).get(cls.name) or {}
+    mine, need = params_of(init)[1:], params_of(first)[1:]
+    ups, want = sheet.get("up"), sheet.get("init")
+    if ups and want:
+        same = dict(zip(want, mine)) if len(want) == len(mine) and not set(ups) <= set(mine) else {}
+        return ", ".join(same.get(u, u) for u in ups)
+    return ", ".join(need) if all(p in mine for p in need) else None
+
+
+def stored_by(init):
+    """Атрибуты, которые записывает конструктор: имя -> строка."""
+    return {n.attr: n.lineno for n in ast.walk(init) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store) and is_self(n.value, init)}
+
+
+def super_in_init(unit, cls):
+    """Конструктор наследника: вызван ли родительский и то ли ему передали. True - найдена ошибка."""
+    init = methods_of(cls).get("__init__")
+    boss = next((c for c in ancestors(unit, cls) if "__init__" in methods_of(c)), None)
+    if init is None or boss is None or params_of(init)[:1] != ["self"] or is_empty(init) and not any(isinstance(s, ast.Pass) for s in init.body):
+        return False
+    first = methods_of(boss)["__init__"]
+    if first.args.vararg or first.args.kwarg or params_of(first)[:1] != ["self"]:
+        return False
+    need, args = params_of(first)[1:], up_args(unit, cls, init, first)
+    good = f"super().__init__({args})" if args is not None else None
+    told = f"{boss.name} ждёт: {', '.join(need)}." if need else f"Конструктору {boss.name} ничего не нужно."
+
+    def wrong(node, title, text, why="", whole=None):
+        """node - что заменить на верный вызов; whole - узел, по которому ставят каретку."""
+        before, after = swap_node(unit, node, good) if good else (None, None)
+        class_add(unit, node.lineno, title, [text + ("" if after else f" В скобках - значения для родителя. {told}")], why,
+                  key=f"super:{cls.name}", names=("super", boss.name), node=whole or node, before=before, after=after)
+        return True
+    calls = []
+    for kind, n, name in super_uses(unit, init):
+        up = unit.parent.get(n)
+        call = up if isinstance(up, ast.Call) and up.func is n else None
+        if kind == "word":
+            return wrong(call or n, "после слова super нет скобок", "super - функция: её вызывают, а потом ставят точку и метод родителя:",
+                         "Иначе Python упадёт: TypeError.", n.value)
+        if kind == "bare":
+            return wrong(n, "после super() не сказано, какой метод вызвать", "super() - это родитель. Нужен его конструктор:")
+        if name != "__init__" and magic_twin(name) == "__init__":
+            return wrong(call or n, f"у родителя нет {name}: конструктор называется __init__", "По два подчёркивания с каждой стороны:",
+                         f"Иначе AttributeError: 'super' object has no attribute '{name}'.", n)
+        if name == "__init__" and kind == "name":
+            return wrong(n, "super().__init__ не вызван: нет скобок", "Без скобок это сам метод, а не его вызов. В скобках - значения для родителя:")
+        if name == "__init__":
+            calls.append((call, call.args))
+    for n in ast.walk(init):
+        if not isinstance(n, ast.Call):
+            continue
+        f = n.func
+        if isinstance(f, ast.Attribute) and f.attr == "__init__" and isinstance(f.value, ast.Name) and f.value.id == boss.name:
+            if n.args and is_self(n.args[0], init):
+                calls.append((n, n.args[1:]))
+                continue
+            return wrong(n, f"{boss.name}.__init__ вызван без объекта", "Чей это конструктор, Python здесь не знает. super() передаёт этот же "
+                         "объект сам:", "Иначе TypeError: не хватает значения.")
+        if isinstance(f, ast.Attribute) and f.attr == "__init__" and is_self(f.value, init):
+            return wrong(n, "конструктор вызывает сам себя", "self.__init__ - это снова он же. К родителю ведёт super():",
+                         "Иначе Python упадёт: значений не столько или вызовы не кончатся.")
+        if isinstance(f, ast.Name) and f.id == boss.name and isinstance(unit.parent.get(n), ast.Expr):
+            return wrong(n, f"здесь создаётся ещё один {boss.name}, а этот объект остаётся пустым",
+                         "Второй объект никому не нужен. Попроси родителя заполнить этот же:", f"Иначе у {cls.name} не будет данных родителя.")
+    if calls:
+        return super_args(unit, cls, init, boss, *calls[0], good) or short_header(unit, cls, init)
+    data = stored_by(first)
+    if not data:
+        return False
+    rows = [st for st in init.body if isinstance(st, ast.Assign) and isinstance(st.targets[0], ast.Attribute) and
+            is_self(st.targets[0].value, init) and st.targets[0].attr in data]
+    names = names_text(sorted(data, key=data.get))
+    if rows:                                    # строки родителя скопированы
+        shut = any(hidden(st.targets[0].attr) for st in rows)
+        line = source_line(unit.file, rows[0].lineno)
+        more = [st.lineno for st in rows[1:]]
+        text = (f"{names_text(st.targets[0].attr for st in rows)} закрыты в классе {boss.name}: здесь появятся другие атрибуты с тем же именем, а его "
+                "методы их не увидят. " if shut else "Работает, но код повторяется. ") + "Пусть родитель запишет своё сам" + \
+            (f", а {rows_text(more)} удали:" if more else ":")
+        if not shut and not (sheet_classes(unit).get(cls.name) or {}).get("parent"):
+            add(7, "!", unit.file, rows[0].lineno, f"строки конструктора {boss.name} повторяются в {cls.name}", [text], kind="classname",
+                key=f"super:{cls.name}", node=rows[0], before=line.strip(), after=good)
+            return False
+        class_add(unit, rows[0].lineno, f"строки из {boss.name} скопированы в {cls.name}", [text], key=f"super:{cls.name}", node=rows[0],
+                  before=line.strip() if good else None, after=good,
+                  why=f"Иначе AttributeError: у объекта нет данных {boss.name}." if shut else "Лист просит код родителя не повторять.")
+        return True
+    if any(isinstance(d, (ast.Name, ast.Call, ast.Attribute)) for d in cls.decorator_list):
+        return False                            # dataclass
+    head = source_line(unit.file, init.lineno)
+    blank = next((s for s in init.body if isinstance(s, ast.Pass)), None) if is_empty(init) else None
+    if blank is not None:
+        return wrong(blank, f"конструктор {cls.name} пустой: родителя не позвали", f"Свой __init__ заменил родительский, и {names} никто не "
+                     "записывает. Попроси родителя:", f"Иначе AttributeError: у объекта нет данных {boss.name}.")
+    pad = " " * (init.body[0].col_offset if init.body else 8)
+    class_add(unit, init.lineno, f"{cls.name} не позвал конструктор родителя",
+              [f"Свой __init__ заменил родительский, и {names} никто не записывает. Попроси родителя сделать свою часть - первой строкой под "
+               "def:", f"    {head.rstrip()}", f"    {pad}{good or 'super().__init__(...)'}"] + ([] if good else [told]),
+              f"Иначе AttributeError: у объекта нет данных {boss.name}.", key=f"super:{cls.name}", node=init)
+    return True
+
+
+def super_args(unit, cls, init, boss, call, args, good):
+    """super().__init__(self, name, age), (name, age, number), (name), (age, name): что не так в скобках. True - сказано."""
+    first = methods_of(boss)["__init__"]
+    need, free = params_of(first)[1:], len(first.args.defaults)
+    if any(isinstance(a, ast.Starred) for a in args) or call.keywords:
+        return False
+    mine = params_of(init)[1:]
+    made = set(mine) | {n.id for n in ast.walk(init) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)} | set(unit.top) | \
+        set(unit.funcs) | set(unit.classes)
+    texts = [segment(unit, a) for a in args]
+
+    def wrong(title, text, why="", node=None):
+        before, after = swap_node(unit, call, good) if good else (None, None)
+        class_add(unit, call.lineno, title, [text + (":" if after else ".")], why, key=f"super:{cls.name}", names=("self",), node=node or call,
+                  before=before, after=after)
+        return True
+    if args and is_self(args[0], init) and super_of(getattr(call.func, "value", None)):
+        return wrong("self в скобках super().__init__ лишний", "super() передаёт объект сам. В скобках только значения для родителя",
+                     "Иначе родителю придёт на одно значение больше: TypeError.", args[0])
+    lost = [a for a in args if isinstance(a, ast.Name) and a.id not in made and not hasattr(builtins, a.id)]
+    sheet = sheet_classes(unit).get(cls.name) or {}
+    if lost and good and sheet.get("init") and not {a.id for a in lost} <= set(sheet["init"]):     # заголовок верный, а в super() старые имена
+        CLASS_SPOTS.update((unit.file, a.lineno, a.id) for a in lost)
+        return wrong(f"{names_text(dict.fromkeys(a.id for a in lost))} здесь нет", f"Конструктору {cls.name} передают {names_text(mine)}. Из этого и "
+                     f"собери то, чего ждёт {boss.name}", f"Иначе NameError: name '{lost[0].id}' is not defined.", lost[0])
+    if lost:
+        names = [a.id for a in lost]
+        want = sheet.get("init")
+        new = want if want and set(names) <= set(want) else names + [p for p in mine if p not in names]
+        line = source_line(unit.file, init.lineno)
+        CLASS_SPOTS.update((unit.file, a.lineno, a.id) for a in lost)
+        class_add(unit, init.lineno, f"в заголовке конструктора нет {names_text(names)}",
+                  [f"Значения для родителя тоже приходят через скобки" + (f": {sheet['sample']}" if sheet.get("sample") else "") +
+                   ". В заголовке пишут все значения - и для родителя, и свои:"],
+                  f"Иначе NameError: name '{names[0]}' is not defined.", key=f"super:{cls.name}", names=names, node=init, before=line.strip(),
+                  after=re.sub(r"\(.*?\)", f"({', '.join(['self'] + list(new))})", line.strip(), count=1))
+        return True
+    if not len(need) - free <= len(args) <= len(need):
+        extra = [t for t in texts if t in mine and t not in need and t not in (sheet.get("up") or [])]
+        short = need[len(args):]
+        text = f"{boss.name} ждёт {len(need)} {plural(len(need), 'значение', 'значения', 'значений')}: {', '.join(need)}" + \
+            (f". А {names_text(extra)} - своё значение {cls.name}, родитель о нём не знает" if len(args) > len(need) and extra else
+             f". Не хватает {names_text(short)}" if len(args) < len(need) else "")
+        error = f"takes {len(need) + 1} positional arguments but {len(args) + 1} were given" if len(args) > len(need) else \
+            f"missing {len(short)} required positional argument{'s' if len(short) > 1 else ''}"
+        return wrong(f"родителю передано {len(args)} {plural(len(args), 'значение', 'значения', 'значений')} вместо {len(need)}" if args else
+                     "родителю ничего не передано", text, f"Иначе TypeError: {boss.name}.__init__() {error}.")
+    if texts != need and sorted(texts) == sorted(need[:len(texts)]):
+        return wrong("значения для родителя стоят не в том порядке", f"{boss.name} ждёт их так: {', '.join(need)}",
+                     "Ошибки не будет, но данные перепутаются.")
+    return False
+
+
+# -------------------------------------------------------------- super() в остальных методах
+def parent_call(unit, cls, m):
+    """Метод наследника с тем же именем, что у родителя: зовёт сам себя, теряет ответ, super() без метода или без скобок."""
+    ups = ancestors(unit, cls)
+    if not ups:
+        return
+    theirs = {}
+    for c in reversed(ups):
+        theirs.update(methods_of(c))
+    boss = theirs.get(m.name)
+    boss_name = next((c.name for c in ups if m.name in methods_of(c)), ups[0].name)
+
+    def put(node, new, title, text, why="", key="", span=None):
+        before, after = swap_node(unit, node, new)
+        class_add(unit, node.lineno, title, [text], why, key=f"supercall:{cls.name}:{m.name}:{key}", names=("super", boss_name),
+                  node=span or node, before=before, after=after)
+    for kind, n, name in super_uses(unit, m):
+        up = unit.parent.get(n)
+        call = up if isinstance(up, ast.Call) and up.func is n else None
+        if kind == "word":
+            put(n.value, "super()", "после слова super нет скобок", "super - функция: сначала её вызывают, потом точка и метод родителя:",
+                "Иначе Python упадёт: у самого super такого метода нет.", "word")
+            return
+        if kind == "bare":
+            if boss is None:
+                class_add(unit, n.lineno, "после super() не сказано, какой метод вызвать", ["super() - это родитель. Дальше точка, его метод и скобки."],
+                          key=f"supercall:{cls.name}:{m.name}:bare", node=n)
+                return
+            args = ", ".join(params_of(m)[1:])
+            put(n, f"super().{m.name}({args})", "после super() не сказано, какой метод вызвать",
+                f"super() - это родитель, а не его ответ. Нужен метод {m.name}:",
+                "Сейчас вместо ответа родителя печатается <super: ...>." if m.name == "__str__" else "", "bare")
+            return
+        if name.startswith("__") and not name.endswith("__"):
+            continue                            # super().__balance: скажет shut_parent
+        if name not in theirs:
+            if hasattr(object, name) or name in strayed(unit, ups[0]) or any(name in ((sheet_classes(unit).get(c.name) or {}).get("methods") or {}) for c in ups):
+                continue                        # по листу он у родителя будет: сначала допиши родителя
+            near = close_name(name, list(theirs)) or (m.name if boss is not None and magic_twin(name) == m.name else None)
+            before, after = swap_node(unit, n, f"super().{near}") if near else (None, None)
+            class_add(unit, n.lineno, f"у {ups[0].name} нет метода {name}",
+                      [f"Опечатка? Есть {near}:" if near else f"Есть {names_text([x for x in theirs if not x.startswith('__')] or ['только конструктор'])}."],
+                      f"Иначе AttributeError: 'super' object has no attribute '{name}'.", key=f"supercall:{cls.name}:{m.name}:name", node=n,
+                      before=before, after=after)
+            return
+        there = theirs[name]
+        if special(there):
+            continue
+        if kind == "name":
+            args = ", ".join(params_of(there)[1:])
+            put(n, f"super().{name}({args})", f"метод {name} не вызван: нет скобок", "Без скобок это сам метод, а не его ответ. Вызывают метод со "
+                "скобками:", key="brackets")
+            return
+        if call.args and is_self(call.args[0], m):
+            put(call, f"super().{name}({', '.join(segment(unit, a) for a in call.args[1:])})", "self в скобках лишний",
+                "super() передаёт объект сам. В скобках только остальные значения:", "Иначе методу придёт на одно значение больше: TypeError.",
+                "self", call.args[0])
+            return
+        need, free = params_of(there)[1:], len(there.args.defaults)
+        if not (call.keywords or there.args.vararg or any(isinstance(a, ast.Starred) for a in call.args)) and \
+                not len(need) - free <= len(call.args) <= len(need):
+            good = ", ".join(need) if all(p in params_of(m) for p in need) else ", ".join(params_of(m)[1:]) if \
+                len(params_of(m)) - 1 == len(need) else None
+            text = f"Метод {name} у родителя ждёт: {', '.join(need) or 'ничего'}"
+            if good is None:
+                class_add(unit, call.lineno, f"родителю передано не то: {name} ждёт {len(need)}", [text + "."], "Иначе TypeError.",
+                          key=f"supercall:{cls.name}:{m.name}:args", node=call)
+            else:
+                put(call, f"super().{name}({good})", f"методу родителя {name} передали {len(call.args)} "
+                    f"{plural(len(call.args), 'значение', 'значения', 'значений')} вместо {len(need)}", text + ":", "Иначе TypeError.", "args")
+            return
+        if isinstance(unit.parent.get(call), ast.Expr) and name == m.name and gives_value(there) and unit.parent[call] is m.body[-1]:
+            st = unit.parent[call]
+            put(st, "return " + segment(unit, st), "ответ родителя потерян: впереди нет return",
+                f"Родитель выполнил {name} и вернул ответ, но {cls.name} никому его не отдал. Поставь return:",
+                "Иначе метод вернёт None.", "lost")
+            return
+    if boss is None:
+        return
+    for n in ast.walk(m):                       # self.cost() внутри cost, str(self) внутри __str__, Parcel.cost()
+        if not isinstance(n, ast.Call):
+            continue
+        f, args = n.func, ", ".join(segment(unit, a) for a in n.args)
+        if isinstance(f, ast.Attribute) and f.attr == m.name and is_self(f.value, m):
+            put(f.value, "super()", f"{m.name} вызывает сам себя", f"self.{m.name} - это снова этот же метод, и так без конца. К родителю ведёт super():",
+                "Иначе RecursionError.", "self", f)
+            return
+        if m.name == "__str__" and isinstance(f, ast.Name) and f.id == "str" and len(n.args) == 1 and is_self(n.args[0], m):
+            put(n, "super().__str__()", "__str__ вызывает сам себя", "str(self) - это снова __str__ этого же объекта, и так без конца. К родителю "
+                "ведёт super():", "Иначе RecursionError.", "self")
+            return
+        if isinstance(f, ast.Attribute) and f.attr == m.name and isinstance(f.value, ast.Name) and f.value.id in {c.name for c in ups} and \
+                not (n.args and is_self(n.args[0], m)):
+            put(n, f"super().{m.name}({args})", f"{m.name} вызван у класса {f.value.id}, а не у этого объекта",
+                "Чью цену, имя или текст считать, класс не знает. super() передаёт родителю этот же объект:" if m.name in ("cost", "__str__") else
+                "Класс - это описание. super() передаёт родителю этот же объект:", "Иначе TypeError: не хватает self.", "class")
+            return
+    for n in ast.walk(m):
+        if m.name == "__str__" and isinstance(n, ast.FormattedValue) and is_self(n.value, m):
+            put(n.value, "super().__str__()", "__str__ вызывает сам себя", "{self} в f-строке - это снова __str__ этого же объекта. К родителю ведёт "
+                "super():", "Иначе RecursionError.", "self")
+            return
+
+
+def gives_value(m):
+    return any(isinstance(r, ast.Return) and r.value is not None and not (isinstance(r.value, ast.Constant) and r.value.value is None)
+               for r in own_statements(m))
+
+
+# -------------------------------------------------------------- закрытые данные родителя
+def shut_parent(unit, cls):
+    """self.__name в Student: атрибут закрыт в Person. Одна находка на класс - с готовой строкой (super() или геттеры)."""
+    ups = ancestors(unit, cls)
+    init = methods_of(cls).get("__init__")
+    own = set(stored_by(init)) if init is not None else set()
+    loads, stores = [], []
+    for m in methods_of(cls).values():
+        for n in ast.walk(m):
+            if not (isinstance(n, ast.Attribute) and hidden(n.attr)):
+                continue
+            boss = next((c for c in ups if n.attr in attrs_of(c)), None)
+            if boss is None or not (super_of(n.value) or is_self(n.value, m) and n.attr not in own):
+                continue
+            (stores if isinstance(n.ctx, ast.Store) else loads).append((n, m, boss))
+    made = {n.attr for n, _, _ in stores}
+    loads = [x for x in loads if x[0].attr not in made or super_of(x[0].value)]
+    if not loads and not stores:
+        return
+    n, m, boss = min(loads or stores, key=lambda x: (x[0].lineno, x[0].col_offset))
+    row, line = n.lineno, source_line(unit.file, n.lineno)
+    here = [x for x in loads if x[0].lineno == row]
+    more = sorted({x[0].lineno for x in loads} - {row})
+    names = list(dict.fromkeys(x[0].attr for x in here)) or [n.attr]
+    for x, _, _ in loads + stores:
+        CLASS_SPOTS.add((unit.file, x.lineno, x.attr))
+    one = len(names) == 1
+    title = f"{names_text(names)} {'закрыт' if one else 'закрыты'} в классе {boss.name}: наследник {'его' if one else 'их'} не видит"
+    why = f"Иначе AttributeError: у объекта нет _{cls.name}{n.attr}."
+    if not loads:                               # self.__age = age в методе наследника
+        setter = next((x.name for x, _ in changers_of(boss, n.attr)), None)
+        class_add(unit, row, f"{n.attr} закрыт в классе {boss.name}: здесь появится другой атрибут с тем же именем",
+                  [f"Методы {boss.name} его не увидят. Меняй данные родителя его методом" + (f": self.{setter}(...)." if setter else ".")],
+                  key=f"shutup:{cls.name}", node=n)
+        return
+    new = parent_answer(unit, m, boss, line)
+    if new:
+        text = f"Два подчёркивания закрывают атрибут и от наследников. {'Этот текст' if m.name == '__str__' else 'Эту часть'} уже умеет " \
+               f"{'собирать' if m.name == '__str__' else 'считать'} сам {boss.name}, спроси его" + tail(more)
+    else:
+        give = {x: getter_of(boss, x) for x in names}
+        if all(give.values()):
+            new = line
+            for x, g in give.items():
+                new = re.sub(rf"(?<!\w)(?:{re.escape(me_of(m) or 'self')}|super\(\))\.{re.escape(x)}(?!\w)", f"self.{g}()", new)
+            text = "Два подчёркивания закрывают атрибут и от наследников. Бери значение геттером, как это делает программа" + tail(more)
+        else:
+            lost = next(x for x, g in give.items() if not g)
+            keep = (sheet_task(unit) or {}).get("keep_class") or m.name in methods_of(boss)
+            text = f"Два подчёркивания закрывают атрибут и от наследников. " + (
+                f"Геттера для {lost} у {boss.name} нет, но нужное уже считает его метод: super().{m.name}()." if keep and m.name in methods_of(boss) else
+                f"Геттера для {lost} у {boss.name} пока нет. Допиши его в {boss.name}: def get{lost[1:]}(self): и return self.{lost}.")
+    class_add(unit, row, title, [text], why, key=f"shutup:{cls.name}", node=n, before=line.strip() if new else None, after=new.strip() if new else None)
+
+
+def parent_answer(unit, m, boss, line):
+    """В строке наследника повторено выражение из return того же метода родителя: заменить его на super().метод(). Иначе None."""
+    theirs = methods_of(boss).get(m.name)
+    rets = [r for r in own_statements(theirs) if isinstance(r, ast.Return) and r.value is not None] if theirs is not None else []
+    if len(rets) != 1 or len(params_of(theirs)) > 1 or rets[0].lineno != rets[0].end_lineno:
+        return None
+    text = segment(unit, rets[0].value)
+    if isinstance(rets[0].value, ast.JoinedStr):
+        inner = re.match(r"[fF](['\"])(.*)\1$", text)
+        if inner and inner.group(2) and inner.group(2) in line:
+            return line.replace(inner.group(2), "{super()." + m.name + "()}", 1)
+        return None
+    flat = [a.strip() for a in re.split(r"(?<=\w) \* (?=\w)", text)]
+    for one in [text] + ([" * ".join(reversed(flat))] if len(flat) == 2 else []):
+        if one in line:
+            return line.replace(one, f"super().{m.name}()", 1)
+    return None
+
+
+# -------------------------------------------------------------- повтор кода и чужой класс
+def body_key(m):
+    return "\n".join(ast.dump(st) for st in bare_body(m))
+
+
+def repeated_methods(unit, cls):
+    """Метод родителя написан в наследнике ещё раз - такой же или только зовёт super(). True - сказано со знаком ✗."""
+    ups = ancestors(unit, cls)
+    sheet = sheet_classes(unit).get(cls.name)
+    if not ups:
+        return False
+    for name, m in methods_of(cls).items():
+        boss = next((c for c in ups if name in methods_of(c)), None)
+        if boss is None or name.startswith("__") or is_empty(m):
+            continue
+        body = bare_body(m)
+        same = body_key(m) == body_key(methods_of(boss)[name])
+        only = len(body) == 1 and isinstance(body[0], ast.Return) and isinstance(body[0].value, ast.Call) and \
+            isinstance(body[0].value.func, ast.Attribute) and super_of(body[0].value.func.value) and body[0].value.func.attr == name and \
+            [segment(unit, a) for a in body[0].value.args] == params_of(m)[1:]
+        extra = sheet is not None and sheet.get("parent") and name not in sheet["methods"]
+        if not (same or only or extra):
+            continue
+        text = [f"{cls.name} и так умеет {name}: метод достался от {boss.name}. Удали строки {m.lineno}-{m.end_lineno}."]
+        if extra:
+            class_add(unit, m.lineno, f"{name} в {cls.name} не нужен: он уже есть у {boss.name}", text, "Лист просит код родителя не повторять.",
+                      key=f"again:{cls.name}:{name}", node=m, level=4)
+            for n in ast.walk(m):
+                if isinstance(n, ast.Attribute):
+                    CLASS_SPOTS.add((unit.file, n.lineno, n.attr))
+            return True
+        add(7, "!", unit.file, m.lineno, f"{name} в {cls.name} повторяет метод {boss.name}", text, kind="classname",
+            key=f"again:{cls.name}:{name}", node=m)
+    return False
+
+
+def changed_given(unit):
+    """Лист дал готовый класс и просит его не менять (лаба 18: Person), а он изменён."""
+    task = sheet_task(unit) or {}
+    if not task.get("keep_class"):
+        return
+    for name, text in (task.get("given_classes") or {}).items():
+        mine = unit.classes.get(name)
+        if mine is None:
+            continue
+        theirs = ast.parse(text).body[0]
+        have, need = methods_of(mine), methods_of(theirs)
+        lost = [n for n in need if n not in have]
+        extra = [n for n in have if n not in need]
+        spoiled = [n for n in need if n in have and (body_key(have[n]) != body_key(need[n]) or params_of(have[n]) != params_of(need[n]))]
+        if not (lost or extra or spoiled) and not mine.bases:
+            continue
+        if lost and outside_class(unit, lost):
+            continue                            # метод стоит без отступа, под классом: об этом скажет fallen_out
+        if lost and not extra and (not spoiled or spoiled == [max(have, key=lambda n: have[n].lineno)]):      # копирует и ещё не закончил
+            class_add(unit, mine.end_lineno, f"класс {name} скопирован не целиком: нет {names_text(lost)}",
+                      ["Скопируй его с листа целиком, до последней строки. Менять в нём ничего не нужно."], key=f"given:{name}")
+            continue
+        spot = have[spoiled[0]] if spoiled else have[extra[0]] if extra else mine
+        what = f"Отличается {'метод' if len(spoiled) == 1 else 'методы'} {names_text(spoiled)}" if spoiled else \
+            f"Нет {names_text(lost)}" if lost else f"Лишний {names_text(extra)}" if extra else "Лишнее в заголовке"
+        row, before, after = first_change(unit, text, theirs, need, have, spoiled)
+        class_add(unit, row or spot.lineno, f"класс {name} изменён, а лист просит его не менять",
+                  [f"{what}. Всё новое пишут в наследнике. Верни {name} как на листе" + (", начиная с этой строки:" if after else
+                                                                                          ": проще всего скопировать его заново.")],
+                  key=f"given:{name}", node=None if row else spot, before=before, after=after)
+
+
+def outside_class(unit, names):
+    """Какой-то из этих методов в ячейке есть, но стоит без отступа, вне класса."""
+    return any(isinstance(st, ast.FunctionDef) and st.name in names and params_of(st)[:1] == ["self"] for st in unit.tree.body)
+
+
+def first_change(unit, text, theirs, need, have, spoiled):
+    """Первая изменённая строка чужого класса, если строк в методе столько же: (строка, было, стало)."""
+    for n in spoiled:
+        a, b = have[n], need[n]
+        mine = [source_line(unit.file, k) for k in range(a.lineno, a.end_lineno + 1)]
+        good = text.split("\n")[b.lineno - 1:b.end_lineno]
+        if len(mine) != len(good):
+            continue
+        for k, (x, y) in enumerate(zip(mine, good)):
+            if x.strip() != y.strip():
+                return a.lineno + k, x.strip(), y.strip()
+    return None, None, None
+
+
+# -------------------------------------------------------------- подсказка «что писать дальше» для наследника
+def heir_start(sheet, name):
+    """Первые строки класса-наследника: заголовок, конструктор и вызов родителя (что в скобках - решает ученик)."""
+    rows = [f"    class {name}({sheet['parent']}):"]
+    if sheet.get("init"):
+        rows += [f"        def __init__(self, {', '.join(sheet['init'])}):", f"            super().__init__(...)     # что ждёт {sheet['parent']}"]
+    return rows
+
+
+# -------------------------------------------------------------- заголовок конструктора и имена без self
+def short_header(unit, cls, init):
+    """def __init__(self, name, age):, а по листу передают ещё и номер; def __init__(self, width, height): у квадрата с одной стороной."""
+    sheet = sheet_classes(unit).get(cls.name) or {}
+    want, mine = sheet.get("init"), params_of(init)[1:]
+    made = set(params_of(init)) | {n.id for n in ast.walk(init) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)} | set(unit.top) | \
+        set(unit.funcs) | set(unit.classes)
+    lost = list(dict.fromkeys(n.id for n in ast.walk(init) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in made and
+                              not hasattr(builtins, n.id)))
+    line = source_line(unit.file, init.lineno)
+    if lost and want and set(lost) <= set(want) and len(mine) < len(want) or lost and not want:
+        new = want if want else mine + lost
+        for n in ast.walk(init):
+            if isinstance(n, ast.Name) and n.id in lost:
+                CLASS_SPOTS.add((unit.file, n.lineno, n.id))
+        class_add(unit, init.lineno, f"в заголовке конструктора нет {names_text(lost)}",
+                  ["Всё, что передают при создании" + (f" ({sheet['sample']})" if sheet.get("sample") else "") + ", приходит через параметры. Допиши:"],
+                  f"Иначе NameError: name '{lost[0]}' is not defined.", key=f"super:{cls.name}", names=lost, node=init, before=line.strip(),
+                  after=re.sub(r"\(.*?\)", f"({', '.join(['self'] + list(new))})", line.strip(), count=1))
+        return True
+    if want and len(mine) > len(want) and sheet.get("up") and not init.args.defaults:
+        class_add(unit, init.lineno, f"{cls.name} создают из {len(want)} {plural(len(want), 'значения', 'значений', 'значений')}, а конструктор ждёт {len(mine)}",
+                  [f"По листу: {sheet['sample']}. В заголовке столько же параметров, а чего ждёт {sheet['parent']}, передай ему сам в "
+                   "super().__init__(...). Заголовок:"], "Иначе TypeError: не хватает значения.", key=f"super:{cls.name}", node=init,
+                  before=line.strip(), after=re.sub(r"\(.*?\)", f"({', '.join(['self'] + list(want))})", line.strip(), count=1))
+        return True
+    return False
+
+
+def kept_as(unit, cls, name):
+    """Параметр конструктора наследника ушёл родителю (super().__init__(side, side)): каким геттером его теперь взять. Или None."""
+    init = methods_of(cls).get("__init__")
+    boss = next((c for c in ancestors(unit, cls) if "__init__" in methods_of(c)), None)
+    if init is None or boss is None:
+        return None
+    call = next((unit.parent[n] for kind, n, x in super_uses(unit, init) if kind == "call" and x == "__init__"), None)
+    args = [a.id if isinstance(a, ast.Name) else None for a in call.args] if call is not None else []
+    if name not in args:
+        return None
+    first = methods_of(boss)["__init__"]
+    for param, arg in zip(params_of(first)[1:], args):
+        if arg != name:
+            continue
+        for st in own_statements(first):
+            if isinstance(st, ast.Assign) and isinstance(st.targets[0], ast.Attribute) and isinstance(st.value, ast.Name) and st.value.id == param:
+                give = getter_of(boss, st.targets[0].attr)
+                if give:
+                    return f"self.{give}()"
+                if not hidden(st.targets[0].attr):
+                    return f"self.{st.targets[0].attr}"
+    return None
+
+
+def bare_parent(unit, cls):
+    """{side} или {self.__side} в методе наследника: значение ушло родителю, в самом наследнике его нет."""
+    init = methods_of(cls).get("__init__")
+    if init is None or not ancestors(unit, cls):
+        return
+    own = set(attrs_of(cls))
+    for m in methods_of(cls).values():
+        if m is init:
+            continue
+        local = set(params_of(m)) | {n.id for n in ast.walk(m) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)} | set(unit.top)
+        for n in ast.walk(m):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in local and n.id in params_of(init)[1:] and n.id not in \
+                    {a.strip("_") for a in own}:
+                name = n.id
+            elif isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load) and is_self(n.value, m) and n.attr not in own and \
+                    n.attr.strip("_") in params_of(init)[1:] and n.attr not in all_methods(unit, cls) and n.attr not in all_attrs(unit, cls) and \
+                    not any(n.attr in attrs_of(c) for c in ancestors(unit, cls)):
+                name = n.attr.strip("_")
+            else:
+                continue
+            give = kept_as(unit, cls, name)
+            if give is None:
+                continue
+            text = segment(unit, n)
+            before, after = swap_node(unit, n, give)
+            if before is None:
+                line = source_line(unit.file, n.lineno)
+                before, after = line.strip(), re.sub(rf"(?<![\w.]){re.escape(text)}(?!\w)", give, line).strip()
+            class_add(unit, n.lineno, f"{text} в {cls.name} нет: это значение хранит родитель",
+                      [f"Конструктор отдал {name} родителю через super(). Возьми его оттуда:"],
+                      f"Иначе {'NameError' if isinstance(n, ast.Name) else 'AttributeError'}: такого имени здесь нет.",
+                      key=f"kept:{cls.name}", names=(name, text), node=n, before=before, after=after)
+            return
+
+
+# -------------------------------------------------------------- программа с объектами родителя и наследников
+def made_twice(unit):
+    """Под if создан один объект, а следующая строка кладёт туда же другой: между ними забыт else."""
+    def made(st):
+        return isinstance(st, ast.Assign) and isinstance(st.value, ast.Call) and isinstance(st.value.func, ast.Name) and st.value.func.id in unit.classes
+    for holder in ast.walk(unit.tree):
+        for rows in (getattr(holder, "body", None), getattr(holder, "orelse", None)):
+            for a, b in zip(rows, rows[1:]) if isinstance(rows, list) else ():
+                after_if = isinstance(a, ast.If)            # вторая строка стоит под if или уже после него
+                choice, first = (a, a.body[-1]) if after_if else (holder, a)
+                if not isinstance(choice, ast.If) or choice.orelse or not made(first) or not made(b) or \
+                        segment(unit, first.targets[0]) != segment(unit, b.targets[0]) or b.end_lineno != b.lineno:
+                    continue
+                pad, second = " " * choice.col_offset, b.value.func.id
+                code = [source_line(unit.file, k).rstrip() for k in range(choice.lineno, first.end_lineno + 1)]
+                code += [pad + "else:", pad + "    " + source_line(unit.file, b.lineno).strip()]
+                class_add(unit, b.lineno, f"эта строка сразу заменяет объект из строки {first.lineno}",
+                          [f"Выполняются обе, и остаётся {second}. Нужна только одна из них: поставь между ними else:"] + ["    " + x for x in code],
+                          f"Сейчас {second} получается всегда, что бы ни ввели." if after_if else
+                          "А если условие не выполнено, не записывается ничего.", key=f"twice:{b.lineno}", node=b)
+                return
+
+
+def not_in_box(unit):
+    """В одной ветке parcels[number] = ExpressParcel(...), в другой parcel = Parcel(...) или {...}: в словарь попало не то."""
+    kinds = object_vars(unit)
+
+    def made(v):
+        return isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id in unit.classes
+    for st in [n for n in ast.walk(unit.tree) if isinstance(n, ast.If) and n.orelse and inside(n, unit.parent, (ast.ClassDef,)) is None]:
+        pairs = [(a, b) for a in st.body for b in st.orelse] + [(b, a) for a in st.body for b in st.orelse]
+        for right, wrong in pairs:
+            if not (isinstance(right, ast.Assign) and isinstance(right.targets[0], ast.Subscript) and made(right.value) and
+                    isinstance(right.targets[0].value, ast.Name)):
+                continue
+            place = segment(unit, right.targets[0])
+            value = wrong.value if isinstance(wrong, (ast.Assign, ast.Expr)) else None
+            if not made(value):
+                continue
+            t = wrong.targets[0] if isinstance(wrong, ast.Assign) else None
+            if isinstance(t, ast.Name) and t.id == right.targets[0].value.id:
+                line = source_line(unit.file, wrong.lineno)
+                class_add(unit, wrong.lineno, f"эта строка заменяет весь {t.id} одним объектом", [f"Объект кладут в словарь по номеру, как в строке "
+                                                                                                  f"{right.lineno}:"],
+                          "Все прежние записи пропадут, и дальше программа упадёт.", key=f"notstored:{wrong.lineno}", node=t, before=line.strip(),
+                          after=f"{place} = {segment(unit, value)}")
+                return
+            if isinstance(t, ast.Subscript) or isinstance(t, ast.Name) and any(
+                    isinstance(n, ast.Name) and n.id == t.id and isinstance(n.ctx, ast.Load) and n.lineno > wrong.lineno and
+                    n.lineno <= (inside(st, unit.parent, (ast.While, ast.For)) or st).end_lineno for n in ast.walk(unit.tree)):
+                continue
+            line = source_line(unit.file, wrong.lineno)
+            class_add(unit, wrong.lineno, f"{value.func.id} создан, но в {right.targets[0].value.id} не попал",
+                      [f"Объект лежит в {t.id if t is not None else 'никуда не'}{'' if t is not None else ' записан'}, а печатают и считают то, что в "
+                       f"{right.targets[0].value.id}. Клади туда же, куда и в строке {right.lineno}:" if t is not None else
+                       f"Объект никуда не записан. Клади его туда же, куда и в строке {right.lineno}:"], "Иначе его не будет в списке.",
+                      key=f"notstored:{wrong.lineno}", node=t or value, before=line.strip(), after=f"{place} = {segment(unit, value)}")
+            return
+    for st in ast.walk(unit.tree):              # parcels[number] = {"name": name, ...}: в словаре лежат объекты
+        if not (isinstance(st, ast.Assign) and isinstance(st.targets[0], ast.Subscript) and isinstance(st.targets[0].value, ast.Name) and
+                isinstance(st.value, (ast.Dict, ast.List, ast.Tuple)) and inside(st, unit.parent, (ast.ClassDef,)) is None):
+            continue
+        k = kind_at(kinds, st.targets[0].value.id, st)
+        if not k or k[1] != "dict" or k[2] not in unit.classes:
+            continue
+        values = st.value.values if isinstance(st.value, ast.Dict) else st.value.elts
+        names = [v.id for v in values if isinstance(v, ast.Name)]
+        init = all_methods(unit, unit.classes[k[2]]).get("__init__")
+        fits = init is not None and len(names) == len(values) == len(params_of(init)) - 1
+        line = source_line(unit.file, st.lineno)
+        class_add(unit, st.lineno, f"в {st.targets[0].value.id} лежат объекты, а здесь кладут {'словарь' if isinstance(st.value, ast.Dict) else 'список'}",
+                  [f"У словаря нет методов {k[2]}, и дальше программа на нём упадёт. Создай объект" + (":" if fits else f": {k[2]}(...).")],
+                  key=f"rawrecord:{st.lineno}", node=st.value, before=line.strip() if fits else None,
+                  after=f"{segment(unit, st.targets[0])} = {k[2]}({', '.join(names)})" if fits else None)
+        return
+
+
+def run_example(unit, sandbox, source, run):
+    """Запуск программы с листа на его примере: (сколько первых строк верны, результат, строки листа, строки программы, всё ли верно)."""
+    try:
+        code = compile(ast.parse(source), unit.path, "exec")
+    except SyntaxError:
+        return -1, None, [], [], False
+    r = run_code(code, {"__name__": "__main__", "__file__": unit.path}, sandbox, inputs=list(run["in"]), files={unit.path},
+                 trace_file=unit.path, calls=[], limit=200000)
+    want, got = normalize_output(run["out"]), normalize_output(r["out"])
+    return first_diff(want, got) if want != got else len(want), r, want, got, want == got and not (r["error"] or r["limit"] or r["waiting"])
+
+
+def program_edits(unit):
+    """Возможные правки программы под классами: [(строка, заголовок, пояснение, новый текст всей ячейки, было, стало, код)]."""
+    rows = unit.source.split("\n")
+    outside = [n for n in ast.walk(unit.tree) if hasattr(n, "lineno") and inside(n, unit.parent, (ast.ClassDef,)) is None and
+               not isinstance(n, ast.ClassDef)]
+    outside.sort(key=lambda n: (n.lineno, n.col_offset))
+
+    def swap(line_no, new):
+        return "\n".join(rows[:line_no - 1] + [new] + rows[line_no:])
+
+    def by_node(node, new, title, text):
+        line = source_line(unit.file, node.lineno)
+        fixed = line[:char_col(line, node.col_offset)] + new + line[char_col(line, node.end_col_offset):]
+        return node.lineno, title, text, swap(node.lineno, fixed), line.strip(), fixed.strip(), []
+    starts = {}
+    for n in outside:
+        if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Constant) and \
+                isinstance(n.value.value, (int, float)) and not isinstance(n.value.value, bool):
+            starts.setdefault(n.targets[0].id, []).append(n)
+    for n in outside:
+        if getattr(n, "end_lineno", None) != n.lineno:
+            continue
+        loop = inside(n, unit.parent, (ast.For, ast.While))
+        if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name):
+            name, value = n.targets[0].id, n.value
+            text = segment(unit, value)
+            if isinstance(loop, ast.For) and name in starts and n not in starts[name] and name not in names_loaded(value):
+                yield by_node(value, f"{name} + {text}", f"в {name} остаётся только последнее число",
+                              "Строка каждый раз заменяет старое число новым. Чтобы сумма росла, новое прибавляют к старому:")
+            if isinstance(loop, ast.For) and isinstance(value, ast.BinOp) and isinstance(value.op, ast.Sub) and segment(unit, value.left) == name:
+                yield by_node(value, f"{name} + {segment(unit, value.right)}", f"{name} становится меньше, а сумма должна расти", "Новое прибавляют:")
+            if isinstance(loop, ast.For) and name in names_loaded(value) and name not in starts and loop.lineno == min(
+                    x.lineno for x in outside if isinstance(x, ast.For) and x.lineno <= n.lineno <= x.end_lineno):
+                pad = " " * loop.col_offset
+                yield loop.lineno, f"{name} не с чего начать: до цикла его нет", "Сумма начинается с нуля. Поставь перед циклом:", \
+                    "\n".join(rows[:loop.lineno - 1] + [f"{pad}{name} = 0"] + rows[loop.lineno - 1:]), None, None, \
+                    [f"{pad}{name} = 0", source_line(unit.file, loop.lineno).rstrip(), pad + "    ..."]
+            if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Sub) and isinstance(value.left, ast.Call) and \
+                    call_name(value.left) in ("max", "len"):
+                yield by_node(value, f"{segment(unit, value.left)} + {segment(unit, value.right)}", "номер получается меньше последнего, а нужен следующий",
+                              "Новый номер - самый большой и ещё один:")
+            if isinstance(value, ast.Call) and call_name(value) in ("max", "len") and len(value.args) == 1:
+                yield by_node(value, f"{text} + 1", f"{text} - это номер последней записи, он уже занят", "Новый номер на 1 больше:")
+            if isinstance(value, ast.Call) and is_input_call(value) and call_name(value) == "input":
+                yield by_node(value, f"int({text})", f"{name} из input() - текст, а нужно число",
+                              "input всегда даёт текст: \"5\", а не 5. Переведи в число сразу при вводе:")
+            if n in starts.get(name, []) and isinstance(value, ast.Constant):
+                grows = [x for x in outside if isinstance(x, (ast.Assign, ast.AugAssign)) and x is not n and name in [
+                    t.id for t in (x.targets if isinstance(x, ast.Assign) else [x.target]) if isinstance(t, ast.Name)] and (
+                        isinstance(x, ast.AugAssign) or name in names_loaded(x.value))]
+                for x in grows:
+                    inner = inside(x, unit.parent, (ast.For,))
+                    if inner is None or inner.lineno == n.lineno:
+                        continue
+                    pad = " " * inner.col_offset
+                    line, head = source_line(unit.file, n.lineno), source_line(unit.file, inner.lineno)
+                    rest = [r for k, r in enumerate(rows, 1) if k != n.lineno]
+                    at = inner.lineno - 1 - (n.lineno < inner.lineno)
+                    new = "\n".join(rest[:at] + [pad + line.strip()] + rest[at:])
+                    if inner in ancestors_of(unit, n):      # total = 0 внутри цикла
+                        yield n.lineno, f"{name} начинается заново на каждом шаге цикла", \
+                            f"Строка {n.lineno} стоит внутри цикла, и старая сумма пропадает. Поставь её перед циклом:", new, None, None, \
+                            [pad + line.strip(), head.rstrip(), pad + "    ..."]
+                    elif n.lineno < inner.lineno and inside(inner, unit.parent, (ast.While,)) is not None and \
+                            inside(n, unit.parent, (ast.While,)) is None:
+                        yield n.lineno, f"{name} помнит сумму прошлого показа", \
+                            f"Строка {n.lineno} выполняется один раз, до меню. Каждый новый показ прибавляет к старой сумме. Поставь её прямо перед " \
+                            "циклом, который считает:", new, None, None, [pad + line.strip(), head.rstrip(), pad + "    ..."]
+        if isinstance(n, ast.Compare) and isinstance(unit.parent.get(n), ast.If) and len(n.ops) == 1:
+            boss = unit.parent[n]
+            kinds = [{c.func.id for st in body for c in ast.walk(st) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and
+                      c.func.id in unit.classes and not isinstance(st, (ast.If, ast.For, ast.While))} for body in (boss.body, boss.orelse)]
+            turned = {ast.Eq: "!=", ast.NotEq: "==", ast.Lt: ">=", ast.GtE: "<", ast.Gt: "<=", ast.LtE: ">"}.get(type(n.ops[0]))
+            if turned:
+                new = f"{segment(unit, n.left)} {turned} {segment(unit, n.comparators[0])}"
+                if all(kinds) and kinds[0] != kinds[1]:
+                    yield by_node(n, new, "условие наоборот: создаётся объект не того класса",
+                                  "Проверь по листу, когда нужен какой объект. Сейчас ветки перепутаны:")
+                else:
+                    yield by_node(n, new, "условие наоборот", "Строки под ним выполняются как раз тогда, когда не нужно:")
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in unit.classes and all(isinstance(a, ast.Name) for a in n.args):
+            init = all_methods(unit, unit.classes[n.func.id]).get("__init__")
+            names, need = [a.id for a in n.args], (params_of(init)[1:] if init is not None else [])
+            if names != need and sorted(names) == sorted(need):
+                yield by_node(n, f"{n.func.id}({', '.join(need)})", "значения в скобках стоят не в том порядке",
+                              f"Конструктор ждёт их так: {', '.join(need)}:")
+
+
+def idle_total(unit):
+    """total = 0, цикл, print(total), а в цикле его никто не увеличивает: [(строка, заголовок, пояснение, новый текст, None, None, код)]."""
+    rows = unit.source.split("\n")
+    changed = {}
+    for n in ast.walk(unit.tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and inside(n, unit.parent, (ast.ClassDef, ast.FunctionDef)) is None:
+            changed.setdefault(n.id, []).append(n)
+    for name, places in changed.items():
+        st = unit.parent.get(places[0])
+        if len(places) != 1 or not (isinstance(st, ast.Assign) and isinstance(st.value, ast.Constant) and st.value.value == 0):
+            continue
+        for loop in [x for x in ast.walk(unit.tree) if isinstance(x, ast.For) and x.lineno > st.lineno and inside(x, unit.parent, (ast.ClassDef,)) is None]:
+            items = {t.id for t in ast.walk(loop.target) if isinstance(t, ast.Name)}
+            calls = list(dict.fromkeys(segment(unit, c) for c in ast.walk(loop) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and
+                                       isinstance(c.func.value, ast.Name) and c.func.value.id in items and not c.args))
+            pad = " " * loop.body[0].col_offset
+            for call in calls:
+                new = f"{pad}{name} = {name} + {call}"
+                yield loop.lineno, f"{name} так и остаётся 0: в цикле его никто не увеличивает", "Последней строкой цикла прибавляй к нему каждое число:", \
+                    "\n".join(rows[:loop.end_lineno] + [new] + rows[loop.end_lineno:]), None, None, \
+                    [source_line(unit.file, loop.lineno).rstrip(), pad + "...", new]
+
+
+def ancestors_of(unit, node):
+    """Все узлы, внутри которых стоит node."""
+    out = []
+    while node in unit.parent:
+        node = unit.parent[node]
+        out.append(node)
+    return out
+
+
+def check_heir_program(unit, sandbox, task):
+    """Классы родителя и наследников верны, а программа с листа печатает не то: одна правка, проверенная запуском на всех примерах."""
+    runs = task.get("runs") or []
+    if not runs or all(isinstance(st, (ast.ClassDef, ast.FunctionDef, ast.Import, ast.ImportFrom)) for st in unit.tree.body):
+        return
+    now = [run_example(unit, sandbox, unit.source, run) for run in runs]
+    bad = next((k for k, x in enumerate(now) if not x[4]), None)
+    if bad is None:
+        return
+    best = None
+    for made in [*program_edits(unit), *idle_total(unit)]:
+        got = [run_example(unit, sandbox, made[3], run) for run in runs]
+        if any(b[0] < a[0] for a, b in zip(now, got)) or got[bad][0] <= now[bad][0]:
+            continue
+        if all(x[4] for x in got):
+            best = made
+            break
+        if not made[1].startswith("условие наоборот"):      # перевёрнутое условие - только если с ним верны все примеры
+            best = best or made
+    right, r, want, mine = now[bad][:4]
+    shown = f" (ввод: {', '.join(x or 'просто Enter' for x in runs[bad]['in'])})" if runs[bad]["in"] else ""
+    w = want[right] if right < len(want) else "(конец)"
+    g = mine[right] if right < len(mine) else None
+    why = f"На примере листа{shown} здесь «{w}», а у тебя " + (f"«{g}»." if g is not None else f"программа падает: {r['error'][0]}." if r["error"]
+                                                             else "ничего.")
+    if best:
+        row, title, text, _, before, after, code = best
+        name = title.split(" ")[0]
+        FOUND[:] = [f for f in FOUND if not (f["file"] == unit.file and f["title"].startswith(f"{name} - текст из input()"))]
+        class_add(unit, row, title, [text] + ["    " + x for x in code], why, key=f"program:{row}", level=3, before=before, after=after,
+                  span=None if before else text_span(unit.file, row, source_line(unit.file, row).strip()))
+        return
+    if g is not None and not r["error"]:
+        other_kind(unit, task, r, right, w, g, why)
+
+
+def own_words(sheet):
+    """Слова образца строки из листа, без имён и чисел: «Борис, 2 кг, срочно за 24 ч» -> {кг, срочно, за, ч}."""
+    text = re.sub(r"^печатает строку вида ", "", (sheet.get("about") or {}).get("__str__") or "")
+    given = {str(a.value) for a in ast.walk(ast.parse(sheet["sample"])) if isinstance(a, ast.Constant)} if sheet.get("sample") else set()
+    return {x for x in re.findall(r"[А-Яа-яЁё]+", text) if x not in given}
+
+
+def other_kind(unit, task, r, i, w, g, why):
+    """Строку напечатал объект одного класса, а по листу здесь другой: Прямоугольник 5 x 5 вместо Квадрат со стороной 5."""
+    sheets = {n: s for n, s in (task.get("classes") or {}).items() if s.get("str")}
+    words = {n: own_words(s) for n, s in sheets.items()}
+
+    def kind(text):
+        fits = [n for n, ws in words.items() if ws and ws <= set(re.findall(r"[А-Яа-яЁё]+", text))]
+        return max(fits, key=lambda n: len(words[n]), default=None)
+    need, have = kind(w), kind(g)
+    first = [re.match(r"\s*(\d+)\b", x) for x in (w, g)]
+    if not need or not have or need == have or (first[0] and first[1] and first[0].group(1) != first[1].group(1)):
+        return
+    calls = [n for n in ast.walk(unit.tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == have and
+             inside(n, unit.parent, (ast.ClassDef,)) is None]
+    late = [c for c in calls if any(isinstance(a, ast.Name) for a in c.args)]
+    spot = late[-1] if late else calls[-1] if len(calls) == 1 else None
+    if spot is None:                            # объекты из списка: сравнить числа в строке
+        numbers = re.findall(r"\d+", w)
+        spot = next((c for c in calls if numbers and all(segment(unit, a) in numbers for a in c.args)), None)
+    line = r["out_lines"][i] if i < len(r.get("out_lines") or []) else 0
+    alone = spot is not None and late and not any(isinstance(n, ast.Name) and n.id == need and n.lineno > spot.lineno - 6 and
+                                                  inside(n, unit.parent, (ast.ClassDef,)) is None and isinstance(unit.parent.get(n), ast.Call) and
+                                                  any(isinstance(a, ast.Name) for a in unit.parent[n].args) for n in ast.walk(unit.tree))
+    text = f"Эту строку печатает объект {have}, а по листу здесь {need}." + (
+        f" Строка {spot.lineno} всегда создаёт {have}: по условию листа иногда нужен {need}. Выбери класс через if." if alone else
+        f" Проверь, какой класс стоит в строке {spot.lineno}." if spot is not None else "")
+    class_add(unit, spot.lineno if spot is not None else line, f"создан {have}, а по листу здесь {need}", [text], why, key="otherclass", level=3,
+              node=spot)
+# ============================================================== запись, её номер, поле записи и весь словарь
+# Самая частая ошибка в программах со словарём записей: student вместо students, number не из этого цикла, points вместо
+# student["points"]. Имени в этом месте нет - и подсказка «посчитай его здесь» или «перебери циклом» уводит не туда. Общий разбор
+# для check_names (имени нет в функции) и check_branch_vars (имя создаётся в другом пункте меню).
+def one_of(name, box):
+    """student - одна из students, city - одна из cities, kurs - один из kurse, person - одна из personen."""
+    return len(name) > 2 and box in [name + x for x in ("s", "es", "e", "n", "en", "er")] or name.endswith("y") and box == name[:-1] + "ies"
+
+
+def record_of_loop(loop, name):
+    """name - запись из for number, student in students.items() (или for student in students.values()): (students, number). Иначе None."""
+    it, target = loop.iter, loop.target
+    way = it.func.attr if isinstance(it, ast.Call) and isinstance(it.func, ast.Attribute) else ""
+    if way not in ("items", "values") or not isinstance(it.func.value, ast.Name):
+        return None
+    if way == "items" and isinstance(target, ast.Tuple) and len(target.elts) == 2 and all(isinstance(e, ast.Name) for e in target.elts) and \
+            target.elts[1].id == name:
+        return it.func.value.id, target.elts[0].id
+    if way == "values" and isinstance(target, ast.Name) and target.id == name:
+        return it.func.value.id, None
+    return None
+
+
+def as_record(unit, root, name):
+    """В root у name берут поле или метод: student["name"], parcel.cost()."""
+    return any(isinstance(n, (ast.Subscript, ast.Attribute)) and isinstance(n.value, ast.Name) and n.value.id == name and
+               (isinstance(n, ast.Attribute) or isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)) for n in ast.walk(root))
+
+
+def is_box(unit, scope, name):
+    """name - словарь «номер -> запись (или объект)»: по значению, по тому, как в него кладут, или по циклу с .items()."""
+    if record_dict(unit, scope, name):
+        return True
+    for n in ast.walk(unit.tree):
+        t = n.targets[0] if isinstance(n, ast.Assign) else None
+        if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == name and not (
+                isinstance(t.slice, ast.Constant) and isinstance(t.slice.value, str)) and (
+                    isinstance(n.value, ast.Dict) or isinstance(n.value, ast.Call) and call_name(n.value) in unit.classes):
+            return True
+        if isinstance(n, ast.For):
+            last = n.target.elts[-1] if isinstance(n.target, ast.Tuple) and n.target.elts else n.target
+            if isinstance(last, ast.Name) and (record_of_loop(n, last.id) or ("", ""))[0] == name and as_record(unit, n, last.id):
+                return True
+    return False
+
+
+def names_of_records(unit, box):
+    """Как в этом файле зовут одну запись словаря box: из циклов и из student = students[number]."""
+    out = set()
+    for n in ast.walk(unit.tree):
+        if isinstance(n, ast.For):
+            out |= {x.id for x in ast.walk(n.target) if isinstance(x, ast.Name) and (record_of_loop(n, x.id) or ("", ""))[0] == box}
+        elif isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Subscript) and \
+                isinstance(n.value.value, ast.Name) and n.value.value.id == box:
+            out.add(n.targets[0].id)
+    return out
+
+
+def names_of_numbers(unit, box):
+    """Как в этом файле зовут номер записи словаря box: students[number], number in students, for number, ... in students.items()."""
+    out = set()
+    for n in ast.walk(unit.tree):
+        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == box and isinstance(n.slice, ast.Name):
+            out.add(n.slice.id)
+        elif isinstance(n, ast.Compare) and isinstance(n.left, ast.Name) and any(
+                isinstance(op, (ast.In, ast.NotIn)) and isinstance(side, ast.Name) and side.id == box for op, side in zip(n.ops, n.comparators)):
+            out.add(n.left.id)
+        elif isinstance(n, ast.For) and isinstance(n.target, ast.Tuple) and len(n.target.elts) == 2 and isinstance(n.target.elts[1], ast.Name) and \
+                (record_of_loop(n, n.target.elts[1].id) or ("", ""))[0] == box:
+            out.add(n.target.elts[0].id)
+    return out
+
+
+def fields_of_records(unit):
+    """Поля записей: {"name": "Anna", "points": 5} -> name и points."""
+    return {k.value for n in ast.walk(unit.tree) if isinstance(n, ast.Dict) and len(n.keys) >= 2 and not isinstance(unit.parent.get(n), ast.keyword)
+            for k in n.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+
+
+def wants_whole_dict(unit, n):
+    """student[number], number in student, max(student), student.items(): здесь нужен весь словарь, а не одна запись."""
+    up = unit.parent.get(n)
+    if isinstance(up, ast.Subscript) and up.value is n:
+        return not (isinstance(up.slice, ast.Constant) and isinstance(up.slice.value, str))
+    if isinstance(up, ast.Compare):
+        return any(isinstance(op, (ast.In, ast.NotIn)) and side is n for op, side in zip(up.ops, up.comparators))
+    if isinstance(up, ast.Attribute) and up.value is n:
+        return up.attr in ("items", "values", "keys") and isinstance(unit.parent.get(up), ast.Call)
+    if isinstance(up, ast.For) and up.iter is n:
+        return True
+    return isinstance(up, ast.Call) and n in up.args and call_name(up) in ("max", "min", "sorted")
+
+
+def known_number(unit, body, box, before, params=()):
+    """В каком имени здесь лежит номер записи словаря box: им уже берут или проверяют запись, его ввели или передали. Или None."""
+    nodes = [x for st in body for x in ast.walk(st)]
+    for x in nodes:
+        if isinstance(x, ast.Subscript) and isinstance(x.value, ast.Name) and x.value.id == box and isinstance(x.slice, ast.Name):
+            return x.slice.id
+        if isinstance(x, ast.Compare) and isinstance(x.left, ast.Name) and any(
+                isinstance(op, (ast.In, ast.NotIn)) and isinstance(side, ast.Name) and side.id == box for op, side in zip(x.ops, x.comparators)):
+            return x.left.id
+    usual = names_of_numbers(unit, box)
+    typed = [t.id for x in nodes if isinstance(x, ast.Assign) and x.lineno < before and isinstance(x.value, ast.Call) and
+             call_name(x.value) != "input" and any(is_input_call(c) for c in ast.walk(x.value)) for t in x.targets if isinstance(t, ast.Name)]
+    ready = [x for x in [*params, *typed] if x in usual]
+    return ready[0] if ready else typed[0] if len(typed) == 1 and not params else None
+
+
+def loop_record(unit, node):
+    """Запись, которую даёт цикл вокруг node: (словарь, имя записи) или None. Запись даёт .items(), .values() или student = students[number]."""
+    cur = unit.parent.get(node)
+    while cur is not None and not isinstance(cur, (ast.FunctionDef, ast.ClassDef)):
+        if isinstance(cur, ast.For):
+            last = cur.target.elts[-1] if isinstance(cur.target, ast.Tuple) and cur.target.elts else cur.target
+            got = record_of_loop(cur, last.id) if isinstance(last, ast.Name) else None
+            if got:
+                return got[0], last.id
+            source = loop_source(cur.iter)
+            rec = record_var(cur, source, last.id) if source and isinstance(last, ast.Name) else None
+            if rec:
+                return source, rec
+        cur = unit.parent.get(cur)
+    return None
+
+
+def swap_same(unit, nodes, new):
+    """(было, стало) строки, где все эти узлы (одинаковые куски кода одной строки) заменены на new."""
+    line = source_line(unit.file, nodes[0].lineno)
+    text = ast.unparse(nodes[0]).replace("'", '"')
+    spots = sorted((char_col(line, n.col_offset), char_col(line, n.end_col_offset)) for n in nodes)
+    if any(line[a:b].replace("'", '"') != text for a, b in spots):      # f-строка на 3.11: места узлов неточные
+        return swap_node(unit, nodes[0], new)
+    out = line
+    for a, b in reversed(spots):
+        out = out[:a] + new + out[b:]
+    return line.strip(), out.strip()
+
+
+def field_text(unit, node, record, field):
+    """student["points"] - с кавычками, которые не сломают f-строку: внутри f"..." нужны одинарные."""
+    line = source_line(unit.file, node.lineno)
+    text = inside(node, unit.parent, (ast.JoinedStr,))
+    q = "'" if text is not None and re.search(r'\bf"', line) else '"'
+    return f"{record}[{q}{field}{q}]"
+
+
+def record_mixup(unit, node, scope, known, body, why, params=()):
+    """node - имя, которого в этом месте нет. Если перепутаны запись, номер, поле и весь словарь, сказать это. True - сказано.
+    known - имена, которые здесь есть, body - строки функции или пункта меню, why - где это имя появляется на самом деле."""
+    name, what, whole = node.id, "один объект" if unit.classes else "одна запись", "объект" if unit.classes else "запись"
+    up, st = unit.parent.get(node), stmt_of(unit, node)
+    pad = " " * st.col_offset
+    boxes = [d for d in sorted(known) if d != name and is_box(unit, scope, d)]
+
+    def say(line, title, fix, before=None, after=None, spot=None, key="mixup", covers=()):
+        add(2, "✗", unit.file, line, title, fix, why, kind="mixup", key=f"{key}:{name}:{line}" if key == "mixup" else f"{key}:{line}",
+            node=spot or node, before=before, after=after)
+        FOUND[-1]["covers"] = set(covers)
+        EXPLAINED.update((unit.file, k) for k in covers)
+        return True
+    mine = loop_record(unit, node)
+    box = next((d for d in boxes if one_of(name, d) or name in names_of_records(unit, d)), None)
+    if box and wants_whole_dict(unit, node):
+        same = [n for n in ast.walk(st) if isinstance(n, ast.Name) and n.id == name and n.lineno == node.lineno and wants_whole_dict(unit, n)]
+        before, after = swap_same(unit, same or [node], box)
+        return say(node.lineno, f"{name} - это {what}, а весь словарь - {box}", ["Здесь нужен весь словарь:"], before, after)
+    if isinstance(up, ast.Subscript) and up.slice is node and mine and isinstance(up.value, ast.Name) and up.value.id == mine[0] and \
+            isinstance(up.ctx, ast.Load) and isinstance(unit.parent.get(up), (ast.Subscript, ast.Attribute)):
+        before, after = swap_node(unit, up, mine[1])        # for student in students.values(): students[number]["points"]
+        return say(node.lineno, f"{whole} этого круга уже лежит в {mine[1]}", [f"Цикл сам кладёт туда каждую запись по очереди, номер не нужен:"
+                                                                         if whole == "запись" else
+                                                                         "Цикл сам кладёт туда каждый объект по очереди, номер не нужен:"], before, after)
+    if mine and mine[1] != name and name in fields_of_records(unit) and not isinstance(up, ast.Dict) and not (
+            isinstance(up, ast.Subscript) and up.slice is node):        # student[points] - забыты кавычки, это другая ошибка
+        before, after = swap_node(unit, node, field_text(unit, node, mine[1], name))
+        return say(node.lineno, f"{name} - это поле записи, а не отдельная переменная",
+                   [f"Запись этого круга лежит в {mine[1]}. Поле берут у неё:"], before, after)
+    if mine and mine[1] != name and unit.classes and any(name in methods_of(c) for c in unit.classes.values()):
+        before, after = swap_node(unit, node, f"{mine[1]}.{name}()")
+        return say(node.lineno, f"{name} - это метод объекта, а не отдельная переменная",
+                   [f"Объект этого круга лежит в {mine[1]}. Метод вызывают через точку:"], before, after)
+    loop = inside(node, unit.parent, (ast.For,))
+    if mine and loop is not None and record_of_loop(loop, mine[1]) == (mine[0], None) and name in names_of_numbers(unit, mine[0]):
+        line = source_line(unit.file, loop.lineno)              # for parcel in parcels.values(): print(number, parcel)
+        return say(loop.lineno, f"{mine[0]}.values() даёт только {'объекты' if unit.classes else 'записи'}, без номеров",
+                   [f"Номер и {whole} вместе даёт .items():"], line.strip(),
+                   re.sub(r"\bfor\s+.*?:", f"for {name}, {mine[1]} in {mine[0]}.items():", line, count=1).strip(), loop.iter, "numbers",
+                   {x.lineno for b in loop.body for x in ast.walk(b) if isinstance(x, ast.Name) and x.id == name})
+    if loop is not None and isinstance(loop.target, ast.Name) and isinstance(loop.iter, ast.Name) and loop.iter.id in boxes and \
+            loop.target.id != name and name in names_of_numbers(unit, loop.iter.id):
+        source, var = loop.iter.id, loop.target.id
+        if any(isinstance(x, ast.Subscript) and isinstance(x.value, ast.Name) and x.value.id == source and isinstance(x.slice, ast.Name) and
+               x.slice.id == var for x in ast.walk(loop)):
+            before, after = swap_node(unit, node, var)
+            return say(node.lineno, f"номер в этом цикле лежит в {var}, а не в {name}", [f"for {var} in {source} даёт номера по одному:"], before, after)
+        line = source_line(unit.file, loop.lineno)
+        below = {x.lineno for b in loop.body for x in ast.walk(b) if isinstance(x, ast.Name) and x.id in (name, var)}
+        return say(loop.lineno, f"for по словарю {source} даёт только номера, а не {'объекты' if unit.classes else 'записи'}",
+                   [f"Номер и {whole} вместе даёт .items():"], line.strip(),
+                   re.sub(r"\bfor\s+.*?:", f"for {name}, {var} in {source}.items():", line, count=1).strip(), loop.iter, "numbers", below)
+    if not box or enclosing_loop(unit, node, box) is not None or mine and mine[0] == box:
+        return False                            # цикл по этому словарю уже есть: скажет loop_element_fix
+    number = known_number(unit, body, box, node.lineno, params)
+    if number:
+        return say(node.lineno, f"{name} здесь ещё не взят из словаря {box}",
+                   [f"{name} - {what} из {box}, а {'его' if unit.classes else 'её'} номер {'пришёл' if number in params else 'лежит'} в {number}. "
+                    f"{'Один объект' if unit.classes else 'Одну запись'} берут по номеру, без цикла. Допиши над строкой {st.lineno}:",
+                    f"    {pad}{name} = {box}[{number}]"])
+    return False
+
+
+def free_number(unit, scope, box):
+    """Имя для номера в for number, student in students.items(): как в других циклах файла; занятое в этом месте не годится."""
+    taken = assigned_names(scope) | (set(params_of(scope)) if isinstance(scope, ast.FunctionDef) else set())
+    used = [n.target.elts[0].id for n in ast.walk(unit.tree) if isinstance(n, ast.For) and isinstance(n.target, ast.Tuple) and len(n.target.elts) == 2 and
+            isinstance(n.target.elts[0], ast.Name) and isinstance(n.target.elts[1], ast.Name) and (record_of_loop(n, n.target.elts[1].id) or ("",))[0] == box]
+    return next(x for x in (*used, "number", "key", "other_number") if x not in taken)
+
+
+def whole_dict_right(unit):
+    """student = student[number]: справа нужен весь словарь students. Дополняет check_unbound_self_ref: меню без функций и main, где
+    словарь создан тут же, а не пришёл параметром."""
+    for st in [n for n in ast.walk(unit.tree) if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)]:
+        v, name = st.value, st.targets[0].id
+        if not (isinstance(v, ast.Subscript) and isinstance(v.value, ast.Name) and v.value.id == name) or \
+                isinstance(v.slice, ast.Constant) and isinstance(v.slice.value, str):
+            continue
+        fn = inside(st, unit.parent, (ast.FunctionDef,))
+        pool = unit.top | (assigned_names(fn) | set(params_of(fn)) if fn is not None else set())
+        box = next((d for d in sorted(pool) if d != name and is_box(unit, fn or unit.tree, d) and
+                    (one_of(name, d) or name in names_of_records(unit, d))), None)
+        told = [f for f in FOUND if f["key"] == f"unbound:{name}" and f["file"] == unit.file]
+        if box is None or any(f["after"] for f in told):
+            continue
+        FOUND[:] = [f for f in FOUND if f not in told]
+        before, after = swap_node(unit, v.value, box)
+        add(2, "✗", unit.file, st.lineno, f"справа стоит {name}, а нужен весь словарь {box}",
+            [f"{box} - {'все объекты' if unit.classes else 'все записи'}, {name} - {'один' if unit.classes else 'одна'}. По номеру берут из всего словаря:"],
+            f"Иначе Python упадёт: имени {name} здесь ещё нет.", kind="unbound", key=f"unbound:{name}", node=v.value, before=before, after=after)
+
+
+def other_record(unit):
+    """for student in students.values(): total = total + students[number]["points"], а number ввели раньше: на каждом круге одна и та же
+    запись вместо той, до которой дошёл цикл."""
+    for loop in [n for n in ast.walk(unit.tree) if isinstance(n, ast.For)]:
+        last = loop.target.elts[-1] if isinstance(loop.target, ast.Tuple) and loop.target.elts else loop.target
+        got = record_of_loop(loop, last.id) if isinstance(last, ast.Name) else None
+        if not got:
+            continue
+        box, rec = got[0], last.id
+        mine = {x.id for x in ast.walk(loop) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
+        for n in sorted((x for b in loop.body for x in ast.walk(b) if isinstance(x, ast.Subscript)), key=lambda x: (x.lineno, x.col_offset)):
+            up, host = unit.parent.get(n), stmt_of(unit, n)
+            field = isinstance(up, ast.Attribute) or isinstance(up, ast.Subscript) and isinstance(up.slice, ast.Constant) and isinstance(up.slice.value, str)
+            foreign = isinstance(n.slice, ast.Name) and n.slice.id not in mine or isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, int)
+            if not (isinstance(n.value, ast.Name) and n.value.id == box and field and foreign) or isinstance(host, ast.For):
+                continue
+            part = host.test if isinstance(host, (ast.If, ast.While)) else host
+            text = segment(unit, n)
+            stored = any(isinstance(x, (ast.Subscript, ast.Attribute)) and isinstance(x.ctx, ast.Store) and segment(unit, x).startswith(text) for x in ast.walk(host))
+            if names_loaded(part) & {rec} or stored or any(f["file"] == unit.file and f["line"] == n.lineno and f["sign"] == "✗" and
+                                                           f["kind"] in ("mixup", "class") for f in FOUND):
+                continue
+            same = [x for x in ast.walk(host) if isinstance(x, ast.Subscript) and x.lineno == n.lineno and segment(unit, x) == text]
+            before, after = swap_same(unit, same, rec)
+            one = "один и тот же объект. Нужен тот" if unit.classes else "одна и та же запись. Нужна та"
+            add(2, "✗", unit.file, n.lineno, f"в цикле сейчас {rec}, а строка берёт {text}", [f"{text} на каждом круге - {one}, до котор{'ого' if unit.classes else 'ой'} "
+                                                                                      "дошёл цикл:"],
+                "Иначе для всех получится одно и то же.", kind="mixup", key=f"otherrecord:{n.lineno}", node=n, before=before, after=after)
+            break
 
 
 # ============================================================== запуск кода у себя (без файлов в твоей папке)
@@ -11280,13 +12844,19 @@ def safe_value(node):
 
 
 def defs_only(unit):
-    """Код без вызовов на верхнем уровне: import, def, class и простые присваивания (данные тестов)."""
-    keep = []
+    """Код без вызовов на верхнем уровне: import, def, class и простые присваивания (данные тестов). Строка, которой нужно имя из
+    пропущенной (rectangle = Rectangle(3, 4), а под ней figures = [rectangle, square]), пропускается тоже."""
+    keep, gone = [], set()
     for st in unit.tree.body:
+        made = {n.id for n in ast.walk(st) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
         if isinstance(st, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             keep.append(st)
-        elif isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None and safe_value(st.value):
+            gone.discard(getattr(st, "name", None))
+        elif isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None and safe_value(st.value) and not gone & names_loaded(st):
             keep.append(st)
+            gone -= made
+        else:
+            gone |= made
     return ast.Module(body=keep, type_ignores=[])
 
 
@@ -11355,6 +12925,12 @@ def fresh_namespace(unit, sandbox, mutant=None):
     res = run_code(code, ns, sandbox, files={unit.path}, limit=200000)
     if res["error"] or res["waiting"] or res["limit"]:
         return None, res
+    if unit.classes:                            # bus = Bus(10) над тест-функцией: объект нужен тестам
+        used = {n.id for t in all_tests(unit) for n in ast.walk(t) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        extra = [st for st in unit.tree.body if isinstance(st, ast.Assign) and isinstance(st.targets[0], ast.Name) and st.targets[0].id in used and
+                 isinstance(st.value, ast.Call) and isinstance(st.value.func, ast.Name) and st.value.func.id in unit.classes]
+    else:
+        extra = []
     if mutant is not None:
         mod = ast.Module(body=[mutant], type_ignores=[])
         ast.fix_missing_locations(mod)
@@ -11362,6 +12938,8 @@ def fresh_namespace(unit, sandbox, mutant=None):
             exec(compile(mod, unit.path, "exec"), ns)
         except Exception as exc:
             return None, {"error": (type(exc).__name__, str(exc), 0, "", "")}
+    if extra:
+        run_code(compile(ast.Module(body=extra, type_ignores=[]), unit.path, "exec"), ns, sandbox, files={unit.path}, limit=20000)
     return ns, res
 
 
@@ -11416,10 +12994,10 @@ def run_tests(unit, sandbox, tests, mutant=None):
         ns["annahme_gleich"] = (rec.close if tolerant else rec.equal)(ns["annahme_gleich"])   # ней abs(ist-soll)
     outcome = []
     for t in tests:
-        if t.name not in ns:
+        if t.name not in ns and not isinstance(unit.parent.get(t), ast.ClassDef):
             continue
         start = len(rec.checks)
-        r = run_code(ns[t.name], ns, sandbox, files={unit.path}, limit=150000)
+        r = run_code(test_caller(ns, unit, t, rec), ns, sandbox, files={unit.path}, limit=150000)
         error = r["error"]
         if mutant is None and error:
             CRASH_AT[t.name] = next((line for name, line in r.get("chain", []) if name == t.name), 0)
@@ -11486,7 +13064,7 @@ def check_helpers(unit, sandbox):
 
 
 def check_tests_runtime(unit, sandbox):
-    tests = test_functions(unit)
+    tests = all_tests(unit)
     if not tests:
         return
     check_helpers(unit, sandbox)
@@ -11554,7 +13132,7 @@ def check_tests_runtime(unit, sandbox):
             kind="testfail", key=f"testfail:{x['line']}", span=text_span(unit.file, x["line"], word))
     for t, e in crashed[:4]:
         etype, emsg, line, func, _ = e
-        if argument_told(unit, line):           # тест упал внутри функции, которой передали не то: на вызове уже сказано
+        if argument_told(unit, line) or crash_told(unit, line, emsg):       # упал внутри функции, которой передали не то: на вызове уже сказано
             continue
         fix = [cap(hint_for(etype, emsg, "Посмотри строку, где упало, и переменные в ней.", unit, line)) + ".",
                f"Python пишет: {etype}: {emsg}"]
@@ -13949,7 +15527,7 @@ def runtime_finding(ctx, scenario, err, tmp):
     if unit is not None and unit.tree is not None and short in ("TypeError", "AttributeError") and argument_told(unit, line):
         return
     for f in FOUND:
-        if f["file"] == file and line in f["lines"] and f["sign"] in ("✗", "!"):
+        if f["file"] == file and (line in f["lines"] or line in f.get("covers", ())) and f["sign"] in ("✗", "!"):
             f["sign"], f["level"] = "✗", min(f["level"], 2)
             if "Запуск-проверка это подтвердила" not in f["why"]:
                 f["why"] = (f["why"] + " " if f["why"] else "") + f"Запуск-проверка это подтвердила ({scenario})."
@@ -17307,6 +18885,346 @@ def stale_precondition(unit, fn, spec, label, doc_node):
         ["Предусловие - то, о чём должен позаботиться вызывающий. А функция на такой вход отвечает None, заботиться уже не о чем:"],
         kind="specpre", key=f"specpre:{fn.name}", span=text_span(unit.file, row, pre), before=line.strip(),
         after=line.strip().replace(pre, "нет", 1))
+# ============================================================== тесты класса и его спецификация (лаба 18, PL5), unittest
+def case_classes(unit):
+    """Классы тестов unittest: class TestBus(unittest.TestCase)."""
+    return [c for c in unit.tree.body if isinstance(c, ast.ClassDef) and any(unparse(b).split(".")[-1] == "TestCase" for b in c.bases)]
+
+
+def case_methods(unit):
+    """Тестовые методы классов unittest - их запускают так же, как функции test_..."""
+    return [m for c in case_classes(unit) for m in c.body if isinstance(m, ast.FunctionDef) and m.name.startswith("test")]
+
+
+def all_tests(unit):
+    return test_functions(unit) + case_methods(unit)
+
+
+def test_caller(ns, unit, t, rec):
+    """Как запустить тест: функция test_... или метод класса unittest (setUp - перед ним, assert... - в общий протокол)."""
+    boss = unit.parent.get(t)
+    if not isinstance(boss, ast.ClassDef):
+        return ns[t.name]
+    equal, close = rec.equal(None), rec.close(None)
+
+    def note(ok, actual, expected, line):
+        rec.checks.append({"ok": bool(ok), "actual": actual, "expected": expected, "name": "", "line": line, "kind": "equal"})
+
+    def go():
+        case = ns[boss.name](t.name)
+        case.assertEqual = lambda first, second, msg=None: equal_at(equal, first, second, sys._getframe(1).f_lineno, rec)
+        case.assertAlmostEqual = lambda first, second, *rest, **more: equal_at(close, first, second, sys._getframe(1).f_lineno, rec)
+        case.assertNotEqual = lambda first, second, msg=None: note(first != second, first, f"не {second!r}", sys._getframe(1).f_lineno)
+        case.assertTrue = lambda value, msg=None: note(value, value, True, sys._getframe(1).f_lineno)
+        case.assertFalse = lambda value, msg=None: note(not value, value, False, sys._getframe(1).f_lineno)
+        case.assertIsNone = lambda value, msg=None: note(value is None, value, None, sys._getframe(1).f_lineno)
+        case.setUp()
+        getattr(case, t.name)()
+        case.tearDown()
+    return go
+
+
+def equal_at(how, first, second, line, rec):
+    how(first, second, "")
+    rec.checks[-1]["line"] = line
+
+
+# -------------------------------------------------------------- тесты класса из листа
+def class_tests(unit):
+    """(задача, что лист просит от тестов класса, класс ученика) или None."""
+    task = sheet_task(unit)
+    asks = (task or {}).get("class_tests")
+    return (task, asks, unit.classes.get(asks["cls"])) if asks else None
+
+
+def copied_from_sheet(unit, task):
+    """Класс коллеги и check_equal берут с листа: чего из этого в ячейке нет."""
+    asks = task["class_tests"]
+    used = {n.id for n in ast.walk(unit.tree) if isinstance(n, ast.Name)}
+    lost = [n for n in (asks["cls"], "check_equal") if n in used and n not in unit.classes and n not in unit.funcs and n not in unit.top]
+    var, cls = asks["object"].split(" ")[0], unit.classes.get(asks["cls"])
+    need = methods_of(ast.parse(task["given_classes"][asks["cls"]]).body[0])
+    short = [n for n in need if n not in methods_of(cls)] if cls is not None else []
+    if short and not outside_class(unit, short):
+        class_add(unit, cls.end_lineno, f"класс {cls.name} скопирован не целиком: нет {names_text(short)}", ["Скопируй его с листа целиком, до последней "
+                                                                                                             "строки."], key="lostmethod")
+        return
+    twice = any(isinstance(n, ast.Expr) and isinstance(n.value, ast.Compare) and isinstance(n.value.left, ast.Name) and n.value.left.id == var
+                for n in ast.walk(unit.tree))                   # bus == Bus(10) отдельной строкой: об этом скажет check_compare_statement
+    for t in test_functions(unit) if not lost and not twice else ():       # тест спрашивает bus, а объект никто не создал
+        node = next((n for n in ast.walk(t) if isinstance(n, ast.Name) and n.id == var and isinstance(n.ctx, ast.Load)), None)
+        if node is not None and var not in unit.top and not any(isinstance(n, ast.Name) and n.id == var and isinstance(n.ctx, ast.Store)
+                                                                for n in ast.walk(t)):
+            for n in ast.walk(t):
+                if isinstance(n, ast.Name) and n.id == var:
+                    CLASS_SPOTS.add((unit.file, n.lineno, var))
+            class_add(unit, node.lineno, f"в тесте {t.name} нет объекта {var}", ["Тест начинается с нового объекта. Первой строкой под def напиши:",
+                                                                                f"    {' ' * t.body[0].col_offset}{asks['object']}"],
+                      f"Иначе NameError: name '{var}' is not defined.", key="noobject", node=node, level=2)
+            return
+    if not lost:
+        return
+    for n in ast.walk(unit.tree):
+        if isinstance(n, ast.Name) and n.id in lost:
+            CLASS_SPOTS.add((unit.file, n.lineno, n.id))
+    node = min((n for n in ast.walk(unit.tree) if isinstance(n, ast.Name) and n.id == lost[0]), key=lambda n: n.lineno)
+    what = f"класса {lost[0]}" if lost[0] == asks["cls"] else "функции check_equal"
+    class_add(unit, node.lineno, f"{what} в этой ячейке нет", [f"Скопируй {'его' if lost[0] == asks['cls'] else 'её'} с листа в начало ячейки: каждая "
+                                                              "ячейка запускается отдельно."], f"Иначе NameError: name '{lost[0]}' is not defined.",
+              key="noclass", node=node, level=2)
+
+
+def untouched(cls, text):
+    """Класс ещё такой, как в листе (docstring и комментарии не считаются)."""
+    theirs = ast.parse(text).body[0]
+    a, b = methods_of(cls), methods_of(theirs)
+    return list(a) == list(b) and all(body_key(a[n]) == body_key(b[n]) and params_of(a[n]) == params_of(b[n]) for n in a)
+
+
+def spied_run(unit, sandbox, tests, asks):
+    """Тесты ученика на верном классе: [(строка, метод, ответ, сколько стало)] - каждый вызов метода из теста, и сами проверки."""
+    ns, _ = fresh_namespace(unit, sandbox, ast.parse(asks["right"]).body[0])
+    if ns is None:
+        return None, None
+    log, box, show = [], ns[asks["cls"]], getattr(ns[asks["cls"]], asks["getter"])
+
+    def spy(name, orig):
+        def call(self, *args):
+            value = orig(self, *args)
+            log.append((sys._getframe(1).f_lineno, name, value, show(self)))
+            return value
+        return call
+    for name in asks["methods"]:
+        setattr(box, name, spy(name, getattr(box, name)))
+    rec = Recorder()
+    if "check_equal" in ns:
+        ns["check_equal"] = rec.equal(None)
+    if "annahme_gleich" in ns:
+        ns["annahme_gleich"] = rec.equal(None)
+    crash = None
+    for t in tests:
+        r = run_code(test_caller(ns, unit, t, rec), ns, sandbox, files={unit.path}, limit=150000)
+        crash = crash or r["error"]
+    return log, (rec.checks, crash)
+
+
+def check_class_tests(unit, sandbox):
+    """Лист просит проверить чужой класс тестами: чего в тестах ещё нет, нашли ли они ошибку, исправлен ли метод."""
+    got = class_tests(unit)
+    if got is None or class_trouble(unit):
+        return
+    task, asks, cls = got
+    given = task["given_classes"][asks["cls"]]
+    tests, last = all_tests(unit), max(n.end_lineno for n in unit.tree.body)
+    var = asks["object"].split(" ")[0]
+    if cls is None:
+        class_add(unit, unit.tree.body[0].lineno, f"класса {asks['cls']} в этой ячейке нет", ["Скопируй его с листа в начало ячейки: каждая ячейка "
+                                                                                             "запускается отдельно."], key="noclass", level=3)
+        return
+    FOUND[:] = [f for f in FOUND if not (f["kind"] == "notests" and f["file"] == unit.file and cell_of(unit.file, f["line"]) == unit.cell)]
+    if not tests:
+        first = asks["steps"][0]
+        class_add(unit, last, "тестов ещё нет", [f"Начни с тест-функции: создай объект, вызови метод, проверь ответ. Сразу под этим - сколько стало "
+                                                f"({asks['getter']}). Начало:", f"    def {asks['test']}():", f"        {asks['object']}",
+                                                f"        check_equal({first[0]}, {first[1]}, \"...\")", "",
+                                                f"Потом случай, когда метод отказывает, и второй метод. В самом конце ячейки - запуск: {asks['test']}()"],
+                  "Без тестов ошибку коллеги не видно: ответы у его класса верные.", key="notests", level=4)
+        FOUND[-1]["fix"] = [x for x in FOUND[-1]["fix"] if x]
+        return
+    tops = {call_name(st.value) for st in unit.tree.body if isinstance(st, ast.Expr) and isinstance(st.value, ast.Call)}
+    called = {n.id for st in unit.tree.body if not isinstance(st, (ast.FunctionDef, ast.ClassDef)) for n in ast.walk(st) if isinstance(n, ast.Name)}
+    idle = next((t for t in test_functions(unit) if t.name not in called and "run_all_tests" not in called), None)
+    if idle is not None or case_methods(unit) and not test_functions(unit) and "unittest.main" not in tops:
+        FOUND[:] = [f for f in FOUND if not (f["kind"] == "testnotcalled" and f["file"] == unit.file and idle is not None and f["line"] == idle.lineno)]
+        run = f"{idle.name}()" if idle is not None else 'unittest.main(argv=[""], exit=False)'
+        class_add(unit, idle.lineno if idle is not None else last, "тесты написаны, но не запущены",
+                  ["Сами они не выполнятся. Последней строкой ячейки, без отступа, напиши:", f"    {run}"], key="idletests", level=4, node=idle)
+        return
+    log, seen = spied_run(unit, sandbox, tests, asks)
+    if log is None or seen[1]:
+        return                                  # тест падает сам: причину назовёт обычная проверка тестов
+    wrong = next((x for x in seen[0] if not x["ok"]), None)
+    if wrong is not None and expectation_from_run(unit, asks, wrong):
+        return
+    changed = not untouched(cls, given)
+    gap = test_gap(unit, sandbox, tests, asks, log, var)
+    if gap is not None:
+        method, kind, line, title, fix, before, after = gap
+        note = "Ошибка коллеги пряталась как раз здесь." if kind == "state_no" and method == asks["bug"] and changed else \
+            "Все тесты прошли, а ошибка в классе есть: её не заметили." if kind == "state_no" and method == asks["bug"] else \
+            f"Лист просит проверить и ответ, и сколько стало, - у {names_text(asks['methods'])}."
+        class_add(unit, line, title, fix, note, key=f"testgap:{method}:{kind}", level=3, before=before, after=after)
+        return
+    start = len(FOUND)
+    fine = check_objects(unit, sandbox, task)
+    if fine or len(FOUND) == start:
+        return
+    made = FOUND[-1]
+    FOUND[:] = [f for f in FOUND if f is made or not (f["kind"] == "testfail" and f["file"] == unit.file and
+                                                      cell_of(unit.file, f["line"]) == unit.cell)]
+    if not changed:
+        made["title"] = f"твой тест нашёл ошибку: метод {asks['bug']} меняет объект и при отказе"
+        made["why"] = "Тест написан верно, исправлять нужно метод." + (" " + made["why"] if made["why"] else "")
+
+
+def expectation_from_run(unit, asks, wrong):
+    """Тест не проходит и на верном классе: ожидаемое взято не из спецификации (например, списано с ответа программы)."""
+    call = next((c for c in ast.walk(unit.tree) if isinstance(c, ast.Call) and len(c.args) >= 2 and c.lineno <= wrong["line"] <= c.end_lineno and
+                 call_name(c).split(".")[-1] in ASSERT_HELPERS + ("assertEqual",)), None)
+    if call is None or not is_literal(call.args[1]):
+        return False
+    line = source_line(unit.file, call.args[1].lineno)
+    a, b = char_col(line, call.args[1].col_offset), char_col(line, call.args[1].end_col_offset)
+    after = line[:a] + repr(wrong["actual"]) + line[b:]
+    FOUND[:] = [f for f in FOUND if not (f["kind"] == "testfail" and f["file"] == unit.file and f["line"] == wrong["line"])]
+    class_add(unit, wrong["line"], f"тест ждёт {wrong['expected']!r}, а по спецификации здесь {wrong['actual']!r}",
+              ["Ожидаемое считают по спецификации и условию, а не берут из ответа программы: иначе тест соглашается с ошибкой. Должно быть:"],
+              "Верный класс такой тест не прошёл бы.", key=f"testwant:{wrong['line']}", level=3, node=call.args[1], before=line.strip(),
+              after=after.strip())
+    return True
+
+
+GAPS = (("answer_yes", True), ("state_yes", True), ("answer_no", False), ("state_no", False))
+
+
+def test_gap(unit, sandbox, tests, asks, log, var):
+    """Чего тесты ещё не замечают: каждая версия класса с одной ошибкой должна провалить хотя бы одну проверку.
+    (метод, вид, строка, заголовок, шаги, было, стало) или None. Граница (edge) - только совет."""
+    def caught(src):
+        outcome = run_tests(unit, sandbox, tests, ast.parse(src).body[0])
+        return outcome is None or any(err or lim or any(not x["ok"] for x in checks) for _, checks, err, lim, _ in outcome)
+    for method in asks["methods"]:
+        for kind, yes in GAPS:
+            if caught(asks["wrong"][method][kind]):
+                continue
+            call = next((x for x in log if x[1] == method and x[2] is yes), None)
+            word = asks["words"][method]["yes" if yes else "no"]
+            if call is None:                    # такого случая в тестах нет совсем
+                sample = asks["samples"][method]["yes" if yes else "no"]
+                where = max(t.end_lineno for t in tests)
+                return method, kind, where, f"в тестах нет случая: {word}", \
+                    [f"Здесь {method} должен ответить {yes}. Допиши, например (числа возьми свои):",
+                     f"    check_equal({sample}, {yes}, \"{word}\")", f"А сразу под этой строкой спроси, сколько стало: {var}.{asks['getter']}()."], None, None
+            line = source_line(unit.file, call[0])
+            node = next((c for c in ast.walk(unit.tree) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == method and
+                         c.lineno == call[0]), None)
+            text = segment(unit, node) if node is not None else f"{var}.{method}(...)"
+            who = segment(unit, node.func.value) if node is not None else var
+            pad = " " * indent_of(line)
+            if kind.startswith("answer"):
+                alone = isinstance(unit.parent.get(node), ast.Expr)
+                new = f"{pad}{'self.assertEqual' if case_methods(unit) and not test_functions(unit) else 'check_equal'}({text}, {yes}" + \
+                    (")" if case_methods(unit) and not test_functions(unit) else f", \"{word}\")")
+                return method, kind, call[0], f"ответ {text} никто не проверяет", \
+                    [f"{cap(word)}: метод должен ответить {yes}. Проверь это" + (":" if alone else f". Например: {new.strip()}")], \
+                    line.strip() if alone else None, new.strip() if alone else None
+            check = f"self.assertEqual({who}.{asks['getter']}(), {call[3]})" if case_methods(unit) and not test_functions(unit) else \
+                f"check_equal({who}.{asks['getter']}(), {call[3]}, \"{'после отказа' if not yes else 'стало'} {call[3]}\")"
+            return method, kind, call[0], f"после {text} никто не спросил, сколько стало", \
+                ["Ответ у метода может быть верным, а объект испорчен. Спроси геттер сразу под этой строкой:", f"    {pad}{check}"], None, None
+    for method in asks["methods"]:
+        if not caught(asks["wrong"][method]["edge"]):
+            add(6, "!", unit.file, min(t.lineno for t in tests), f"граница у {method} не проверена: {asks['words'][method]['edge']}",
+                ["С ошибкой в знаке (>= вместо >) твои тесты тоже пройдут. Можно добавить случай, когда числа ровно хватает: ответ True."],
+                kind="edge", key=f"edge:{method}")
+            break
+    return None
+
+
+# -------------------------------------------------------------- спецификация класса
+def check_class_specs(unit):
+    """Описание класса и спецификации открытых методов: те, которых требует лист (✗), и - если классы здесь описывают - остальные (!)."""
+    got = class_tests(unit)
+    asks = got[1] if got else None
+    for cls in unit.classes.values():
+        if cls in case_classes(unit):
+            continue
+        methods = {n: m for n, m in methods_of(cls).items() if not n.startswith("_") and not is_empty(m)}
+        described = [m for m in methods.values() if ast.get_docstring(m)]
+        need = asks["docs"] if asks and cls.name == asks["cls"] else []
+        if not need and not (ast.get_docstring(cls) or described):
+            continue
+        start = len(FOUND)
+        about_class_doc(unit, cls, cls.name in need)
+        for n, m in methods.items():
+            if n in need or ast.get_docstring(m):
+                spec_of_function(unit, m)
+                method_effects(unit, cls, m)
+        for f in FOUND[start:]:
+            name = f["key"].split(":")[1] if ":" in f["key"] else ""
+            if need and (name in need or f["key"].startswith("classdoc")) and f["kind"] != "annot" and f["key"] != "classdoc:soft":
+                f["sign"], f["level"] = "✗", 6
+        silent = [n for n in methods if n not in need and not ast.get_docstring(methods[n])]
+        if silent and described and not need:
+            add(6, "!", unit.file, methods[silent[0]].lineno, f"в классе {cls.name} без спецификации: {names_text(silent)}",
+                ["Спецификация класса - это его описание и спецификация каждого открытого метода. Начни с первого:"] +
+                ["    " + x for x in spec_template(methods[silent[0]], "", unit)], kind="nospec", key=f"nospec:{cls.name}",
+                node=methods[silent[0]])
+
+
+def about_class_doc(unit, cls, need):
+    """Docstring сразу под class: что это за объект и что значат данные, которые передают при создании."""
+    doc = ast.get_docstring(cls)
+    init = methods_of(cls).get("__init__")
+    params = params_of(init)[1:] if init is not None else []
+    pad = " " * (cls.col_offset + 4)
+    if doc is None:
+        rows = range(cls.lineno + 1, (cls.body[0].lineno if cls.body else cls.lineno + 1))
+        comment = next((n for n in list(rows) + [cls.lineno - 1] if source_line(unit.file, n).strip().startswith("#") and
+                        not source_line(unit.file, n).strip().startswith("# %%")), None)
+        late = next((st for st in cls.body[1:] if isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str)), None)
+        if comment or late is not None:
+            row = comment or late.lineno
+            add(6, "!", unit.file, row, f"описание класса {cls.name} написано " + ("комментарием" if comment else "не сразу под строкой class"),
+                ["Docstring - это текст в тройных кавычках, и стоит он сразу под строкой class. Только его видят help и Spyder. " +
+                 ("Замени # на тройные кавычки: \"\"\" перед текстом и \"\"\" после него." if comment else "Перенеси его туда.")], kind="classdoc",
+                key=f"classdoc:{cls.name}")
+            return
+        above = stray_doc(unit, cls) if need else None
+        inner = init.body[0] if need and init is not None and ast.get_docstring(init) else None
+        if above is not None or inner is not None:
+            a, b = (above or inner).lineno, (above or inner).end_lineno
+            add(6, "!", unit.file, a, f"описание класса {cls.name} стоит " + ("над строкой class" if above is not None else "внутри __init__"),
+                [f"Вырежи {'строки ' + str(a) + '-' + str(b) if b > a else 'строку ' + str(a)} и вставь сразу под строкой class {cls.name}:, с отступом "
+                 "в 4 пробела."], "Описанием класса Python считает только текст сразу под class: его и покажет help.", kind="classdoc",
+                key=f"classdoc:{cls.name}", node=above or inner)
+            return
+        if need:
+            add(6, "!", unit.file, cls.lineno, f"у класса {cls.name} нет описания",
+                [f"Сразу под строкой class {cls.name}: вставь docstring и допиши вместо точек:", f"    {pad}\"\"\"", f"    {pad}(что это за объект и что в нём "
+                 "хранится)", ""] + [f"    {pad}Параметр {p}: ..." for p in params] + [f"    {pad}\"\"\""],
+                "Спецификация класса - это его описание и спецификации открытых методов.", kind="classdoc", key=f"classdoc:{cls.name}", node=cls)
+            FOUND[-1]["fix"] = [x for x in FOUND[-1]["fix"] if x]
+        return
+    if not need:
+        return
+    spec = parse_spec(doc)
+    node = cls.body[0]
+    param_label_typos(unit, node, spec, params)
+    if not spec["desc"]:
+        add(6, "!", unit.file, node.lineno, f"в описании класса {cls.name} не сказано, что это за объект",
+            ["Первой строкой, одной фразой: что это и что в нём хранится."], kind="classdoc", key=f"classdoc:{cls.name}")
+    lost = [p for p in params if p not in spec["params"] and not re.search(rf"(?<!\w){p}(?!\w)", doc)]
+    if lost:
+        add(6, "!", unit.file, node.lineno, f"в описании класса {cls.name} не сказано, что значит {names_text(lost)}",
+            ["Это передают при создании объекта. Допиши:"] + [f"    {pad}Параметр {p}: ..." for p in lost], kind="classdoc", key=f"classdoc:{cls.name}")
+
+
+def method_effects(unit, cls, m):
+    """«Побочные эффекты: нет» у метода, который меняет объект."""
+    doc = ast.get_docstring(m)
+    spec = parse_spec(doc) if doc else None
+    if not spec or spec["side"] is None or not NO_EFFECT.match(spec["side"]):
+        return
+    changed = [n for n in own_statements(m) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store) and is_self(n.value, m)]
+    if not changed:
+        return
+    FOUND[:] = [f for f in FOUND if not (f["kind"] == "specside" and f["key"] == f"specside:{m.name}")]
+    row = next((n for n in range(m.body[0].lineno, m.body[0].end_lineno + 1) if FIELD["side"].match(source_line(unit.file, n))), m.body[0].lineno)
+    add(6, "!", unit.file, row, f"{m.name} меняет объект, а в побочных эффектах стоит «{spec['side'].strip()}»",
+        ["Побочные эффекты метода - это то, что меняется в объекте. Напиши словами, что становится другим и когда: при каком ответе меняется, а при "
+         f"каком нет."], f"Меняет строка {changed[0].lineno}: {source_line(unit.file, changed[0].lineno).strip()}", kind="specside",
+        key=f"specside:{m.name}")
 # ============================================================== какое значение ушло в функцию: вопрос вместо ответа, одно из нескольких
 QUESTION = re.compile(r"[^\W\d_][\w ().,\-–—]*:\s*$")          # «Имя: », «Код города:» - текст вопроса для input
 
@@ -17604,6 +19522,7 @@ PROFILES = {
     'lab15': {'tasks': [{'part': 1, 'n': 1, 'title': 'Сокращённое имя', 'funcs': ['short_name'], 'runs': [], 'named': ['short_name'], 'bugs': 0, 'tested': ['short_name'], 'testnames': [], 'negative': ['short_name']}, {'part': 1, 'n': 2, 'title': 'От тестов к коду', 'funcs': ['bonus_points'], 'runs': [], 'named': ['bonus_points'], 'bugs': 0, 'tested': ['bonus_points'], 'testnames': ['test_bonus_points'], 'negative': ['bonus_points'], 'start': {}}, {'part': 1, 'n': 3, 'title': 'От кода к спецификации', 'funcs': ['judge_score'], 'runs': [], 'named': ['judge_score'], 'given': {'judge_score': 'def judge_score(scores: list) -> float:\n    if len(scores) < 3:\n        return None\n    total = sum(scores) - min(scores) - max(scores)\n    return total / (len(scores) - 2)'}, 'bugs': 0, 'tested': ['judge_score'], 'testnames': [], 'negative': ['judge_score']}, {'part': 1, 'n': 4, 'title': 'Файл от лектора: дроби', 'funcs': ['ggt', 'kuerzen', 'addieren'], 'runs': [], 'named': ['ggt', 'kuerzen', 'addieren'], 'bugs': 0, 'tested': ['ggt', 'kuerzen', 'addieren'], 'testnames': ['test__ggt', 'test_addieren', 'test_kuerzen'], 'start': {'ggt': 'def ggt(a: int, b: int) -> int:\n    """\n    Наибольший общий делитель двух целых чисел.\n\n    Signatur: ggt: int int -> int\n    Parameter a: целое число\n    Parameter b: целое число\n    Rückgabewert: наибольшее g > 0, на которое делятся и a, и b;\n        0, если a и b оба равны 0\n    Vorbedingung: Keine\n    Seiteneffekte: Keine\n    """\n    while b != 0:\n        r = a % b\n        a = b\n        b = r\n    return a', 'kuerzen': 'def kuerzen(z: int, n: int) -> tuple:\n    """\n    Сокращает дробь z/n.\n\n    Signatur: kuerzen: int int -> (int, int)\n    Parameter z: числитель\n    Parameter n: знаменатель\n    Rückgabewert: два целых числа x и y, такие что z/n = x/y,\n        у x и y нет общих делителей больше 1 и y > 0 (знак дроби\n        у числителя); None, если n равно 0\n    Vorbedingung: Keine\n    Seiteneffekte: Keine\n    """\n    pass', 'addieren': 'def addieren(z1: int, n1: int, z2: int, n2: int) -> tuple:\n    if n1 == 0 or n2 == 0:\n        return None\n    return kuerzen(z1 * n2 + z2 * n1, n1 * n2)'}}, {'part': 2, 'n': 1, 'title': 'Сделай тестируемой: счёт за свет', 'funcs': ['used_energy', 'energy_price'], 'runs': [{'in': ['1200', '1350', '1350', '1500'], 'out': 'Прошлые показания: 1200\nНовые показания: 1350\nРасход: 150 кВтч, к оплате: 52.50 евро\nВсего по всем счетам: 52.50 евро\nПрошлые показания: 1350\nНовые показания: 1500\nРасход: 150 кВтч, к оплате: 52.50 евро\nВсего по всем счетам: 105.00 евро'}], 'named': [], 'bugs': 0, 'tested': ['used_energy', 'energy_price'], 'testnames': [], 'negative': ['used_energy', 'energy_price'], 'start': {}}, {'part': 2, 'n': 2, 'title': 'Треугольник', 'funcs': ['parse_sides', 'triangle_kind'], 'runs': [{'in': ['3 4 5'], 'out': 'Стороны через пробел: 3 4 5\nТреугольник: разносторонний'}, {'in': ['1 2 3'], 'out': 'Стороны через пробел: 1 2 3\nИз таких отрезков треугольник не сложить'}, {'in': ['3 4'], 'out': 'Стороны через пробел: 3 4\nНужно три числа через пробел'}], 'named': ['parse_sides', 'triangle_kind'], 'bugs': 0, 'tested': ['parse_sides', 'triangle_kind'], 'testnames': [], 'negative': ['parse_sides', 'triangle_kind']}]},
     'lab16': {'tasks': [{'part': 1, 'n': 1, 'title': 'Знакомство', 'funcs': [], 'runs': [{'in': [], 'out': 'Привет, меня зовут Курт. Мой возраст: 20.\nПривет, меня зовут Анна. Мой возраст: 19.\nПривет, меня зовут Курт. Мой возраст: 21.\nПривет, меня зовут Анна. Мой возраст: 19.', 'uses': {'introduce': 1, 'birthday': 2}}], 'named': [], 'classes': {'Person': {'init': ['name', 'age'], 'attrs': {'name': 'name', 'age': 'age'}, 'methods': {'introduce': {'params': [], 'returns': False, 'bool': False, 'changes': []}, 'birthday': {'params': [], 'returns': False, 'bool': False, 'changes': ['age']}}, 'str': False, 'sample': 'Person("Курт", 20)', 'about': {'name': 'имя', 'age': 'возраст', 'introduce': 'печатает приветствие: Привет, меня зовут Курт. Мой возраст: 20.', 'birthday': 'день рождения: возраст становится больше на 1'}, 'used': ['birthday', 'introduce']}}, 'objects': [{'do': 'person = Person("Лев", 30)', 'cls': 'Person'}, {'ask': 'person.name', 'why': 'Имя из скобок должно лежать в атрибуте name.', 'cls': 'Person', 'want': "'Лев'"}, {'ask': 'person.age', 'why': 'Возраст из скобок должен лежать в атрибуте age.', 'cls': 'Person', 'want': '30'}, {'shows': 'person.introduce()', 'why': 'Приветствие - как в листе, с именем и возрастом этого человека.', 'cls': 'Person', 'want': 'Привет, меня зовут Лев. Мой возраст: 30.'}, {'do': 'person.birthday()', 'move': 1, 'cls': 'Person'}, {'ask': 'person.age', 'why': 'После дня рождения возраст больше на 1. Новое число нужно записать в объект.', 'cls': 'Person', 'want': '31'}, {'shows': 'person.introduce()', 'why': 'После дня рождения приветствие показывает новый возраст.', 'cls': 'Person', 'want': 'Привет, меня зовут Лев. Мой возраст: 31.'}]}, {'part': 1, 'n': 2, 'title': 'Мероприятие', 'funcs': [], 'runs': [{'in': [], 'out': 'Концерт: свободно 5 из 5\nTrue\nКонцерт: свободно 2 из 5\nFalse\n2', 'uses': {'free_places': 0, 'book': 1}}], 'named': [], 'classes': {'Event': {'init': ['title', 'places'], 'attrs': {'title': 'title', 'places': 'places', 'booked': '0'}, 'methods': {'free_places': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'book': {'params': ['count'], 'returns': True, 'bool': True, 'changes': ['booked']}}, 'str': True, 'sample': 'Event("Концерт", 5)', 'about': {'title': 'название', 'places': 'сколько мест всего', 'booked': 'сколько мест занято', 'free_places': 'возвращает, сколько мест свободно', 'book': 'бронирует count мест и возвращает True. Если столько свободных мест нет, ничего не меняет и возвращает False', '__str__': 'печатает строку вида Концерт: свободно 5 из 5'}, 'used': ['book', 'free_places']}}, 'objects': [{'do': 'party = Event("Вечеринка", 5)', 'cls': 'Event'}, {'ask': 'party.free_places()', 'why': 'У нового мероприятия свободны все места: свободно = всего минус занято.', 'cls': 'Event', 'want': '5'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Из 5 мест просят 2 - бронь должна пройти, ответ True.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.booked', 'why': 'Бронь прошла: в booked лежит, сколько мест занято, - 2.', 'cls': 'Event', 'want': '2'}, {'ask': 'party.free_places()', 'why': 'Бронь прошла: 2 места из 5 заняты, свободно должно стать 3.', 'cls': 'Event', 'want': '3'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Свободно 3 места, просят 2 - бронь должна пройти.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.free_places()', 'why': 'Две брони по 2 места - занято 4. Новая бронь прибавляется к старой, а не заменяет её.', 'cls': 'Event', 'want': '1'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Осталось 1 место, просят 2 - бронь не проходит, ответ False.', 'cls': 'Event', 'want': 'False'}, {'ask': 'party.free_places()', 'why': 'Бронь не прошла - значит, и мест занято столько же. Сначала проверка, потом изменение.', 'cls': 'Event', 'want': '1'}, {'ask': 'party.book(1)', 'move': 1, 'why': 'Осталось 1 место и просят 1 - это ещё можно: отказ, только когда просят больше, чем есть.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.free_places()', 'why': 'Последнее место занято, свободно 0.', 'cls': 'Event', 'want': '0'}, {'shows': 'print(party)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Event', 'want': 'Вечеринка: свободно 0 из 5'}], 'program': True}, {'part': 1, 'n': 3, 'title': 'Касса', 'funcs': [], 'runs': [{'in': ['1', '4', '1', '2', '7', '0'], 'out': '1 Концерт: свободно 5 из 5\n2 Театр: свободно 3 из 3\n3 Кино: свободно 10 из 10\nНомер (0 - конец): 1\nСколько билетов: 4\nБилеты проданы.\nНомер (0 - конец): 1\nСколько билетов: 2\nСтолько мест нет.\nНомер (0 - конец): 7\nТакого мероприятия нет.\nНомер (0 - конец): 0\n1 Концерт: свободно 1 из 5\n2 Театр: свободно 3 из 3\n3 Кино: свободно 10 из 10', 'asks': [3, 4, 6, 7, 9, 11], 'uses': {'book': 5}}], 'named': [], 'classes': {'Event': {'init': ['title', 'places'], 'attrs': {'title': 'title', 'places': 'places', 'booked': '0'}, 'methods': {'free_places': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'book': {'params': ['count'], 'returns': True, 'bool': True, 'changes': ['booked']}}, 'str': True, 'sample': 'Event("Концерт", 5)', 'about': {'title': 'название', 'places': 'сколько мест всего', 'booked': 'сколько мест занято', 'free_places': 'возвращает, сколько мест свободно', 'book': 'бронирует count мест и возвращает True. Если столько свободных мест нет, ничего не меняет и возвращает False', '__str__': 'печатает строку вида Концерт: свободно 5 из 5'}, 'used': ['book']}}, 'objects': [{'do': 'party = Event("Вечеринка", 5)', 'cls': 'Event'}, {'ask': 'party.free_places()', 'why': 'У нового мероприятия свободны все места: свободно = всего минус занято.', 'cls': 'Event', 'want': '5'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Из 5 мест просят 2 - бронь должна пройти, ответ True.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.booked', 'why': 'Бронь прошла: в booked лежит, сколько мест занято, - 2.', 'cls': 'Event', 'want': '2'}, {'ask': 'party.free_places()', 'why': 'Бронь прошла: 2 места из 5 заняты, свободно должно стать 3.', 'cls': 'Event', 'want': '3'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Свободно 3 места, просят 2 - бронь должна пройти.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.free_places()', 'why': 'Две брони по 2 места - занято 4. Новая бронь прибавляется к старой, а не заменяет её.', 'cls': 'Event', 'want': '1'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Осталось 1 место, просят 2 - бронь не проходит, ответ False.', 'cls': 'Event', 'want': 'False'}, {'ask': 'party.free_places()', 'why': 'Бронь не прошла - значит, и мест занято столько же. Сначала проверка, потом изменение.', 'cls': 'Event', 'want': '1'}, {'ask': 'party.book(1)', 'move': 1, 'why': 'Осталось 1 место и просят 1 - это ещё можно: отказ, только когда просят больше, чем есть.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.free_places()', 'why': 'Последнее место занято, свободно 0.', 'cls': 'Event', 'want': '0'}, {'shows': 'print(party)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Event', 'want': 'Вечеринка: свободно 0 из 5'}], 'copied': True, 'whole_input': True}, {'part': 2, 'n': 1, 'title': 'Карты столовой', 'funcs': [], 'runs': [{'in': ['1', '3', '102', '5', '2', '102', '10', '3', '102', '5', '1', '0'], 'out': '1 - все карты, 2 - пополнить, 3 - оплатить, 0 - выход\nКоманда: 1\n101 Анна: 12 евро\n102 Борис: 3 евро\n103 Вера: 20 евро\nКоманда: 3\nНомер карты: 102\nСумма: 5\nНе хватает денег.\nКоманда: 2\nНомер карты: 102\nСумма: 10\nКарта пополнена.\nКоманда: 3\nНомер карты: 102\nСумма: 5\nОплачено.\nКоманда: 1\n101 Анна: 12 евро\n102 Борис: 8 евро\n103 Вера: 20 евро\nКоманда: 0', 'asks': [1, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 21], 'uses': {'pay': 8, 'top_up': 12}}, {'in': ['3', '105', '0'], 'out': '1 - все карты, 2 - пополнить, 3 - оплатить, 0 - выход\nКоманда: 3\nНомер карты: 105\nТакой карты нет.\nКоманда: 0', 'asks': [1, 2, 4]}], 'named': [], 'classes': {'Card': {'init': ['owner', 'balance'], 'attrs': {'owner': 'owner', 'balance': 'balance'}, 'methods': {'top_up': {'params': ['amount'], 'returns': False, 'bool': False, 'changes': ['balance']}, 'pay': {'params': ['price'], 'returns': True, 'bool': True, 'changes': ['balance']}}, 'str': True, 'sample': 'Card("Анна", 12)', 'about': {'owner': 'имя владельца', 'balance': 'сколько евро на карте', 'top_up': 'пополняет карту на amount евро', 'pay': 'оплачивает покупку и возвращает True. Если денег на карте не хватает, ничего не меняет и возвращает False', '__str__': 'печатает строку вида Анна: 12 евро'}, 'used': ['pay', 'top_up']}}, 'objects': [{'do': 'card = Card("Лев", 10)', 'cls': 'Card'}, {'ask': 'card.balance', 'why': 'Сумма из скобок должна лежать в атрибуте balance.', 'cls': 'Card', 'want': '10'}, {'do': 'card.top_up(5)', 'move': 1, 'cls': 'Card'}, {'ask': 'card.balance', 'why': 'Было 10 евро, пополнили на 5 - стало 15. Новая сумма прибавляется к старой.', 'cls': 'Card', 'want': '15'}, {'ask': 'card.pay(4)', 'move': 1, 'why': 'На карте 15 евро, покупка за 4 проходит, ответ True.', 'cls': 'Card', 'want': 'True'}, {'ask': 'card.balance', 'why': 'Покупка прошла: 15 минус 4.', 'cls': 'Card', 'want': '11'}, {'ask': 'card.pay(20)', 'move': 1, 'why': 'На карте 11 евро, покупка за 20 не проходит, ответ False.', 'cls': 'Card', 'want': 'False'}, {'ask': 'card.balance', 'why': 'Покупка не прошла - деньги остались на карте. Сначала проверка, потом изменение.', 'cls': 'Card', 'want': '11'}, {'ask': 'card.pay(11)', 'move': 1, 'why': 'На карте 11 евро и покупка за 11 - денег ровно хватает, отказа быть не должно.', 'cls': 'Card', 'want': 'True'}, {'ask': 'card.balance', 'why': 'Потратили всё, на карте 0.', 'cls': 'Card', 'want': '0'}, {'shows': 'print(card)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Card', 'want': 'Лев: 0 евро'}], 'whole_input': True}]},
     'lab17': {'tasks': [{'part': 1, 'n': 1, 'title': 'Личные данные', 'funcs': [], 'runs': [{'in': [], 'out': 'Курт, возраст: 20\nTrue\nFalse\nFalse\nКурт 21', 'uses': {'set_age': 1, 'get_name': 4, 'get_age': 4}}], 'named': [], 'classes': {'Person': {'init': ['name', 'age'], 'attrs': {'__name': 'name', '__age': 'age'}, 'methods': {'get_name': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'get_age': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'set_age': {'params': ['age'], 'returns': True, 'bool': True, 'changes': ['__age']}}, 'str': True, 'sample': 'Person("Курт", 20)', 'about': {'__name': 'имя', '__age': 'возраст', 'get_name': 'возвращает имя', 'get_age': 'возвращает возраст', 'set_age': 'меняет возраст и возвращает True. Возраст бывает от 0 до 120: другое число метод не записывает и возвращает False', '__str__': 'печатает строку вида Курт, возраст: 20'}, 'used': ['get_age', 'get_name', 'set_age']}}, 'objects': [{'do': 'person = Person("Лев", 30)', 'cls': 'Person'}, {'ask': 'person.get_name()', 'why': 'Геттер возвращает имя, которое передали при создании.', 'cls': 'Person', 'want': "'Лев'"}, {'ask': 'person.get_age()', 'why': 'Геттер возвращает возраст, который передали при создании.', 'cls': 'Person', 'want': '30'}, {'ask': 'person.set_age(31)', 'move': 1, 'why': '31 - правильный возраст: метод записывает его и отвечает True.', 'cls': 'Person', 'want': 'True'}, {'ask': 'person.get_age()', 'why': 'После set_age(31) возраст стал 31: новое значение лежит в закрытом атрибуте.', 'cls': 'Person', 'want': '31'}, {'ask': 'person.set_age(-1)', 'move': 1, 'why': 'Возраст меньше 0 не бывает: проверка до записи, ответ False.', 'cls': 'Person', 'want': 'False'}, {'ask': 'person.set_age(121)', 'move': 1, 'why': 'По листу возраст не больше 120: проверка до записи, ответ False.', 'cls': 'Person', 'want': 'False'}, {'ask': 'person.get_age()', 'why': 'Метод отказал - значит, и возраст остался прежним. Сначала проверка, потом запись.', 'cls': 'Person', 'want': '31'}, {'ask': 'person.set_age(0)', 'move': 1, 'why': '0 - ещё правильный возраст: по листу он от 0 до 120.', 'cls': 'Person', 'want': 'True'}, {'ask': 'person.set_age(120)', 'move': 1, 'why': '120 - ещё правильный возраст: по листу он от 0 до 120.', 'cls': 'Person', 'want': 'True'}, {'shows': 'print(person)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Person', 'want': 'Лев, возраст: 120'}], 'program': True}, {'part': 1, 'n': 2, 'title': 'Электронная очередь', 'funcs': [], 'runs': [{'in': ['Anna', 'Boris', 'Vera', ''], 'out': 'Имя: Anna\nТалон 1: Anna\nИмя: Boris\nТалон 2: Boris\nИмя: Vera\nТалон 3: Vera\nИмя: \nВыдано талонов: 3', 'asks': [0, 2, 4, 6]}], 'named': [], 'classes': {'Ticket': {'init': ['name'], 'attrs': {'__number': 'Ticket.count', '__name': 'name'}, 'methods': {}, 'str': True, 'sample': 'Ticket("Anna")', 'about': {'count': 'атрибут класса: сколько талонов уже выдано', '__number': 'номер талона', '__name': 'имя посетителя', '__str__': 'печатает строку вида Талон 1: Anna'}, 'used': [], 'common': {'count': '0'}}}, 'objects': [{'do': 'first = Ticket("Лев")', 'cls': 'Ticket'}, {'shows': 'print(first)', 'why': 'Первый талон получает номер 1: сначала счётчик становится больше на 1, потом он и есть номер.', 'cls': 'Ticket', 'want': 'Талон 1: Лев'}, {'do': 'second = Ticket("Мия")', 'move': 1, 'cls': 'Ticket'}, {'shows': 'print(second)', 'why': 'Номера идут по порядку: у второго талона 2. Счётчик один на весь класс.', 'cls': 'Ticket', 'want': 'Талон 2: Мия'}, {'shows': 'print(first)', 'why': 'Номер первого талона не меняется, когда выдают второй: он лежит в самом объекте.', 'cls': 'Ticket', 'want': 'Талон 1: Лев'}, {'ask': 'Ticket.count', 'why': 'Выдано два талона. Общий счётчик лежит в самом классе.', 'cls': 'Ticket', 'want': '2'}]}, {'part': 1, 'n': 3, 'title': 'Шаги за день', 'funcs': [], 'runs': [{'in': [], 'out': '14000 шагов\nTrue\nFalse\nTrue\n20000 шагов\n6000 шагов'}], 'named': [], 'classes': {'Steps': {'init': ['count'], 'attrs': {'__count': 'count'}, 'methods': {}, 'str': True, 'sample': 'Steps(6000)', 'about': {'__count': 'число шагов', '__add__': 'новый объект Steps: шаги за два дня вместе', '__eq__': 'True, если шагов поровну, иначе False', '__lt__': 'True, если в первый день шагов меньше, иначе False', '__str__': 'печатает строку вида 6000 шагов'}, 'used': [], 'ops': ['__add__', '__eq__', '__lt__']}}, 'objects': [{'do': 'first = Steps(100)', 'cls': 'Steps'}, {'do': 'second = Steps(50)', 'cls': 'Steps'}, {'do': 'third = Steps(100)', 'cls': 'Steps'}, {'shows': 'print(first)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Steps', 'want': '100 шагов'}, {'shows': 'print(first + second)', 'why': 'Сумма - новый объект Steps, поэтому он печатается как все: с тем же словом.', 'cls': 'Steps', 'want': '150 шагов'}, {'shows': 'print(first)', 'why': 'Сложение не меняет сами объекты: в первом по-прежнему 100.', 'cls': 'Steps', 'want': '100 шагов'}, {'ask': 'first == third', 'why': 'Шагов поровну, 100 и 100, - ответ True.', 'cls': 'Steps', 'want': 'True'}, {'ask': 'first == second', 'why': '100 и 50 - не поровну, ответ False.', 'cls': 'Steps', 'want': 'False'}, {'ask': 'second < first', 'why': '50 меньше 100, ответ True.', 'cls': 'Steps', 'want': 'True'}, {'ask': 'first < second', 'why': '100 не меньше 50, ответ False.', 'cls': 'Steps', 'want': 'False'}, {'ask': 'first < third', 'why': '100 и 100: поровну - это не меньше, ответ False.', 'cls': 'Steps', 'want': 'False'}], 'program': True}, {'part': 2, 'n': 1, 'title': 'Прокат самокатов', 'funcs': [], 'runs': [{'in': ['1', '2', '2', '20', '3', '2', '2', '2', '20', '1', '0'], 'out': '1 - все самокаты, 2 - поездка, 3 - зарядка, 0 - выход\nКоманда: 1\n1 Молния: 80 %\n2 Ветер: 15 %\n3 Комета: 40 %\nКоманда: 2\nНомер самоката: 2\nМинут: 20\nЗаряда не хватит.\nКоманда: 3\nНомер самоката: 2\nСамокат заряжен.\nКоманда: 2\nНомер самоката: 2\nМинут: 20\nПоехали. Осталось заряда: 80\nКоманда: 1\n1 Молния: 80 %\n2 Ветер: 80 %\n3 Комета: 40 %\nКоманда: 0', 'asks': [1, 5, 6, 7, 9, 10, 12, 13, 14, 16, 20], 'uses': {'ride': 8, 'recharge': 11, 'get_charge': 15}}, {'in': ['2', '7', '0'], 'out': '1 - все самокаты, 2 - поездка, 3 - зарядка, 0 - выход\nКоманда: 2\nНомер самоката: 7\nТакого самоката нет.\nКоманда: 0', 'asks': [1, 2, 4]}], 'named': [], 'classes': {'Scooter': {'init': ['title', 'charge'], 'attrs': {'__title': 'title', '__charge': 'charge'}, 'methods': {'get_charge': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'ride': {'params': ['minutes'], 'returns': True, 'bool': True, 'changes': ['__charge']}, 'recharge': {'params': [], 'returns': False, 'bool': False, 'changes': ['__charge']}}, 'str': True, 'sample': 'Scooter("Молния", 80)', 'about': {'__title': 'название', '__charge': 'заряд батареи, от 0 до 100', 'get_charge': 'возвращает заряд', 'ride': 'поездка: каждая минута отнимает 1 % заряда. Возвращает True. Если заряда не хватает, ничего не меняет и возвращает False', 'recharge': 'заряжает батарею до 100 %', '__str__': 'печатает строку вида Молния: 80 %'}, 'used': ['get_charge', 'recharge', 'ride']}}, 'objects': [{'do': 'scooter = Scooter("Ракета", 30)', 'cls': 'Scooter'}, {'ask': 'scooter.get_charge()', 'why': 'Геттер возвращает заряд, который передали при создании.', 'cls': 'Scooter', 'want': '30'}, {'ask': 'scooter.ride(10)', 'move': 1, 'why': 'Заряда 30, поездка на 10 минут проходит, ответ True.', 'cls': 'Scooter', 'want': 'True'}, {'ask': 'scooter.get_charge()', 'why': 'Поездка прошла: 30 минус 10.', 'cls': 'Scooter', 'want': '20'}, {'ask': 'scooter.ride(21)', 'move': 1, 'why': 'Заряда 20, а минут 21 - поездка не проходит, ответ False.', 'cls': 'Scooter', 'want': 'False'}, {'ask': 'scooter.get_charge()', 'why': 'Поездка не прошла - заряд прежний. Сначала проверка, потом изменение.', 'cls': 'Scooter', 'want': '20'}, {'ask': 'scooter.ride(20)', 'move': 1, 'why': 'Заряда 20 и минут 20 - его ровно хватает, отказа быть не должно.', 'cls': 'Scooter', 'want': 'True'}, {'ask': 'scooter.get_charge()', 'why': 'Проехали на весь заряд, осталось 0.', 'cls': 'Scooter', 'want': '0'}, {'do': 'scooter.recharge()', 'move': 1, 'cls': 'Scooter'}, {'ask': 'scooter.get_charge()', 'why': 'Батарея была пустой, после зарядки в ней 100.', 'cls': 'Scooter', 'want': '100'}, {'ask': 'scooter.ride(40)', 'move': 1, 'why': 'Заряда 100, поездка на 40 минут проходит, ответ True.', 'cls': 'Scooter', 'want': 'True'}, {'do': 'scooter.recharge()', 'move': 1, 'cls': 'Scooter'}, {'ask': 'scooter.get_charge()', 'why': 'После зарядки ровно 100: к старому заряду ничего не прибавляют, его заменяют.', 'cls': 'Scooter', 'want': '100'}, {'shows': 'print(scooter)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Scooter', 'want': 'Ракета: 100 %'}], 'whole_input': True}]},
+    'lab18': {'tasks': [{'part': 1, 'n': 1, 'title': 'Студент', 'funcs': [], 'runs': [{'in': [], 'out': 'Курт, возраст: 20\nАнна, возраст: 19, номер: 1024\nTrue\nАнна, возраст: 20, номер: 1024\nАнна 1024', 'uses': {'get_number': 4}}], 'named': [], 'classes': {'Student': {'init': ['name', 'age', 'number'], 'attrs': {'__number': 'number'}, 'methods': {'get_number': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Student("Анна", 19, 1024)', 'about': {'__number': 'номер студенческого билета', 'get_number': 'возвращает номер', '__str__': 'печатает строку вида Анна, возраст: 19, номер: 1024'}, 'used': ['get_number'], 'parent': 'Person', 'up': ['name', 'age']}}, 'objects': [{'do': 'student = Student("Лев", 30, 77)', 'cls': 'Student'}, {'ask': 'student.get_number()', 'why': 'Номер, который передали при создании, лежит в закрытом атрибуте наследника.', 'cls': 'Student', 'want': '77'}, {'ask': 'student.get_name()', 'why': 'Имя записывает родитель: super().__init__ передаёт ему имя и возраст.', 'cls': 'Student', 'want': "'Лев'"}, {'ask': 'student.get_age()', 'why': 'Возраст записывает родитель: super().__init__ передаёт ему имя и возраст, в этом порядке.', 'cls': 'Student', 'want': '30'}, {'ask': 'student.set_age(121)', 'move': 1, 'why': 'Проверка возраста досталась от Person: 121 она не пропускает.', 'cls': 'Student', 'want': 'False'}, {'ask': 'student.set_age(31)', 'move': 1, 'why': 'Проверка возраста досталась от Person: 31 - правильный возраст.', 'cls': 'Student', 'want': 'True'}, {'ask': 'student.get_age()', 'why': 'После set_age(31) возраст стал 31.', 'cls': 'Student', 'want': '31'}, {'shows': 'print(student)', 'why': 'Строка из Person и ещё номер. Сверь её с листом буква в букву.', 'cls': 'Student', 'want': 'Лев, возраст: 31, номер: 77'}], 'given_classes': {'Person': 'class Person:\n    def __init__(self, name, age):\n        self.__name = name\n        self.__age = age\n\n    def get_name(self):\n        return self.__name\n\n    def get_age(self):\n        return self.__age\n\n    def set_age(self, age):\n        if age < 0 or age > 120:\n            return False\n        self.__age = age\n        return True\n\n    def __str__(self):\n        return f"{self.__name}, возраст: {self.__age}"'}, 'keep_class': True, 'program': True}, {'part': 1, 'n': 2, 'title': 'Фигуры', 'funcs': [], 'runs': [{'in': [], 'out': 'Прямоугольник 3 x 4\nПлощадь: 12\nПериметр: 14\nКвадрат со стороной 5\nПлощадь: 25\nПериметр: 20\nПрямоугольник 10 x 2\nПлощадь: 20\nПериметр: 24\nОбщая площадь: 57', 'uses': {'area': 1, 'perimeter': 2}}], 'named': [], 'classes': {'Rectangle': {'init': ['width', 'height'], 'attrs': {'__width': 'width', '__height': 'height'}, 'methods': {'get_width': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'area': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'perimeter': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Rectangle(3, 4)', 'about': {'__width': 'ширина', '__height': 'высота; оба числа передают при создании: Rectangle(3, 4)', 'get_width': 'возвращает ширину', 'area': 'возвращает площадь: ширина, умноженная на высоту', 'perimeter': 'возвращает периметр: сумму длин всех четырёх сторон', '__str__': 'печатает строку вида Прямоугольник 3 x 4'}, 'used': ['area', 'perimeter']}, 'Square': {'init': ['side'], 'attrs': {}, 'methods': {}, 'str': True, 'sample': 'Square(5)', 'about': {'__init__': 'при создании передают одно число, длину стороны', '__str__': 'печатает строку вида Квадрат со стороной 5'}, 'used': [], 'parent': 'Rectangle', 'up': ['side', 'side']}}, 'objects': [{'do': 'figure = Rectangle(2, 5)', 'cls': 'Rectangle'}, {'ask': 'figure.get_width()', 'why': 'Первое число в скобках - ширина.', 'cls': 'Rectangle', 'want': '2'}, {'ask': 'figure.area()', 'why': 'Площадь - ширина, умноженная на высоту: 2 * 5.', 'cls': 'Rectangle', 'want': '10'}, {'ask': 'figure.perimeter()', 'why': 'Периметр - сумма всех четырёх сторон: 2 + 5 + 2 + 5.', 'cls': 'Rectangle', 'want': '14'}, {'shows': 'print(figure)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Rectangle', 'want': 'Прямоугольник 2 x 5'}, {'do': 'square = Square(6)', 'cls': 'Square'}, {'ask': 'square.get_width()', 'why': 'Ширина квадрата - его сторона. Её записывает родитель: super().__init__ передаёт ему ширину и высоту.', 'cls': 'Square', 'want': '6'}, {'ask': 'square.area()', 'why': 'Сторона 6: и ширина, и высота у квадрата по 6, площадь 6 * 6. Считает её родитель.', 'cls': 'Square', 'want': '36'}, {'ask': 'square.perimeter()', 'why': 'Четыре стороны по 6. Считает периметр родитель.', 'cls': 'Square', 'want': '24'}, {'shows': 'print(square)', 'why': 'У квадрата свой __str__. Сверь строку с листом буква в букву.', 'cls': 'Square', 'want': 'Квадрат со стороной 6'}]}, {'part': 1, 'n': 3, 'title': 'Автобус', 'funcs': [], 'runs': [], 'named': [], 'classes': {}, 'objects': [{'do': 'bus = Bus(10)', 'cls': 'Bus'}, {'ask': 'bus.enter(4)', 'move': 1, 'why': 'В автобусе 10 мест, входят 4 - места хватает, ответ True.', 'cls': 'Bus', 'want': 'True'}, {'ask': 'bus.get_people()', 'why': 'Вошли 4 - в автобусе 4 пассажира.', 'cls': 'Bus', 'want': '4'}, {'ask': 'bus.enter(7)', 'move': 1, 'why': 'Свободно 6 мест, а хотят войти 7 - ответ False.', 'cls': 'Bus', 'want': 'False'}, {'ask': 'bus.get_people()', 'why': 'Метод отказал, значит, никто не вошёл: пассажиров столько же. Сначала проверка, потом изменение.', 'cls': 'Bus', 'want': '4'}, {'ask': 'bus.enter(6)', 'move': 1, 'why': 'Свободно 6 мест, хотят войти 6 - это ещё можно: отказ, только когда мест не хватает.', 'cls': 'Bus', 'want': 'True'}, {'ask': 'bus.get_people()', 'why': 'Автобус полный: 10 пассажиров.', 'cls': 'Bus', 'want': '10'}, {'ask': 'bus.leave(3)', 'move': 1, 'why': 'В автобусе 10 человек, выходят 3 - ответ True.', 'cls': 'Bus', 'want': 'True'}, {'ask': 'bus.get_people()', 'why': 'Вышли 3 из 10 - осталось 7.', 'cls': 'Bus', 'want': '7'}, {'ask': 'bus.leave(8)', 'move': 1, 'why': 'В автобусе 7 человек, 8 выйти не могут - ответ False.', 'cls': 'Bus', 'want': 'False'}, {'ask': 'bus.get_people()', 'why': 'Метод отказал, значит, никто не вышел: по-прежнему 7.', 'cls': 'Bus', 'want': '7'}, {'ask': 'bus.leave(7)', 'move': 1, 'why': 'Выходят все 7 - это можно, ответ True.', 'cls': 'Bus', 'want': 'True'}, {'ask': 'bus.get_people()', 'why': 'Вышли все, автобус пустой.', 'cls': 'Bus', 'want': '0'}], 'given_classes': {'Bus': 'class Bus:\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        """\n        Показывает, сколько пассажиров в автобусе.\n\n        Сигнатура: get_people: -> int\n        Результат: число пассажиров\n        Предусловие: нет\n        Побочные эффекты: нет\n        """\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        """\n        Впускает пассажиров.\n\n        Сигнатура: enter: int -> bool\n        Параметр count: сколько человек хотят войти\n        Результат: True, если вошли все; False, если столько\n            свободных мест нет\n        Предусловие: count > 0\n        Побочные эффекты: при True пассажиров становится больше\n            на count, при False их число не меняется\n        """\n        self.__people = self.__people + count\n        if self.__people > self.__places:\n            return False\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True'}, 'class_tests': {'cls': 'Bus', 'test': 'test_bus', 'getter': 'get_people', 'object': 'bus = Bus(10)', 'methods': ['enter', 'leave'], 'bug': 'enter', 'docs': ['Bus', 'leave'], 'right': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'wrong': {'enter': {'answer_yes': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return None\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'state_yes': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'answer_no': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return True\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'state_no': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        self.__people = self.__people + count\n        if self.__people > self.__places:\n            return False\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'edge': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count >= self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n'}, 'leave': {'answer_yes': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return None\n', 'state_yes': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        return True\n', 'answer_no': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return True\n        self.__people = self.__people - count\n        return True\n', 'state_no': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        self.__people = self.__people - count\n        if self.__people < 0:\n            return False\n        return True\n', 'edge': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count >= self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n'}}, 'steps': [['bus.enter(4)', 'True']], 'samples': {'enter': {'yes': 'bus.enter(4)', 'no': 'bus.enter(20)'}, 'leave': {'yes': 'bus.leave(1)', 'no': 'bus.leave(20)'}}, 'words': {'enter': {'yes': 'места хватает', 'no': 'мест не хватает', 'edge': 'заняты ровно все места'}, 'leave': {'yes': 'пассажиры выходят', 'no': 'столько пассажиров нет', 'edge': 'вышли ровно все'}}}, 'bugs': 0}, {'part': 2, 'n': 1, 'title': 'Посылки', 'funcs': [], 'runs': [{'in': ['1', '2', 'Vera', '5', '12', '1', '0'], 'out': '1 - все посылки, 2 - новая посылка, 0 - выход\nКоманда: 1\n1 Анна, 3 кг\nЦена: 6\n2 Борис, 2 кг, срочно за 24 ч\nЦена: 14\nВсего: 20\nКоманда: 2\nКому: Vera\nВес, кг: 5\nЗа сколько часов (0 - не срочно): 12\nЗаписана посылка 3\nКоманда: 1\n1 Анна, 3 кг\nЦена: 6\n2 Борис, 2 кг, срочно за 24 ч\nЦена: 14\n3 Vera, 5 кг, срочно за 12 ч\nЦена: 20\nВсего: 40\nКоманда: 0', 'asks': [1, 7, 8, 9, 10, 12, 20], 'uses': {'cost': 3}}, {'in': ['2', 'Lev', '1', '0', '1', '0'], 'out': '1 - все посылки, 2 - новая посылка, 0 - выход\nКоманда: 2\nКому: Lev\nВес, кг: 1\nЗа сколько часов (0 - не срочно): 0\nЗаписана посылка 3\nКоманда: 1\n1 Анна, 3 кг\nЦена: 6\n2 Борис, 2 кг, срочно за 24 ч\nЦена: 14\n3 Lev, 1 кг\nЦена: 2\nВсего: 22\nКоманда: 0', 'asks': [1, 2, 3, 4, 6, 14], 'uses': {'cost': 8}}], 'named': [], 'classes': {'Parcel': {'init': ['name', 'weight'], 'attrs': {'__name': 'name', '__weight': 'weight'}, 'methods': {'cost': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Parcel("Анна", 3)', 'about': {'__name': 'кому посылка', '__weight': 'вес в килограммах; при создании передают имя и вес: Parcel("Анна", 3)', 'cost': 'возвращает цену: 2 евро за каждый килограмм', '__str__': 'печатает строку вида Анна, 3 кг'}, 'used': ['cost']}, 'ExpressParcel': {'init': ['name', 'weight', 'hours'], 'attrs': {'__hours': 'hours'}, 'methods': {'cost': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'ExpressParcel("Борис", 2, 24)', 'about': {'__hours': 'за сколько часов доставят; при создании передают имя, вес и часы: ExpressParcel("Борис", 2, 24)', 'cost': 'возвращает цену обычной посылки и ещё 10 евро', '__str__': 'печатает строку вида Борис, 2 кг, срочно за 24 ч'}, 'used': ['cost'], 'parent': 'Parcel', 'up': ['name', 'weight']}}, 'objects': [{'do': 'parcel = Parcel("Лев", 4)', 'cls': 'Parcel'}, {'ask': 'parcel.cost()', 'why': 'Каждый килограмм стоит 2 евро: 4 * 2.', 'cls': 'Parcel', 'want': '8'}, {'shows': 'print(parcel)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Parcel', 'want': 'Лев, 4 кг'}, {'do': 'express = ExpressParcel("Мия", 4, 5)', 'cls': 'ExpressParcel'}, {'ask': 'express.cost()', 'why': 'Обычная посылка в 4 кг стоит 8 евро, срочная - на 10 евро дороже.', 'cls': 'ExpressParcel', 'want': '18'}, {'shows': 'print(express)', 'why': 'Строка обычной посылки и ещё срок. Сверь её с листом буква в букву.', 'cls': 'ExpressParcel', 'want': 'Мия, 4 кг, срочно за 5 ч'}], 'whole_input': True}]},
     'rno2': {'tasks': [{'part': 1, 'n': 2, 'title': 'Новый прайс', 'funcs': ['discounted'], 'runs': [{'in': [], 'out': 'Новые цены: [75.0, 30.0, 1]\nСтарые цены: [100, 40, 1.2]'}], 'named': ['discounted']}, {'part': 1, 'n': 3, 'title': 'Зачисление из PL3', 'funcs': ['next_number', 'enroll'], 'runs': [{'in': [], 'out': "1001\n1002\nNone\n{1001: {'name': 'Анна Вебер', 'gender': 'female'}, 1002: {'name': 'Борис Клейн', 'gender': 'male'}}"}], 'named': ['next_number', 'enroll']}, {'part': 1, 'n': 4, 'title': 'Возраст по имени', 'funcs': ['guess_age'], 'runs': [{'in': [], 'out': 'anna: 50\nqzxwvk: возраст неизвестен'}], 'named': ['guess_age']}, {'part': 2, 'n': 5, 'title': 'Удали лишнее', 'funcs': ['read_int', 'free_copies', 'menu_give'], 'runs': [{'in': ['1', '7', '1', '7', '1', '7', '2', '0'], 'out': '1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВыдано, осталось: 1\n1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВыдано, осталось: 0\n1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВсе экземпляры выданы\n1 - выдать | 0 - выход\nВыбор: 2\nНет такого пункта\n1 - выдать | 0 - выход\nВыбор: 0\nДо свидания'}], 'named': ['read_int', 'free_copies', 'menu_give']}, {'part': 2, 'n': 6, 'title': 'Оценка от 1.0 до 5.0', 'funcs': ['add_grade'], 'runs': [{'in': [], 'out': "False\nTrue\nTrue\nFalse\n{'Физика': 1.0, 'Химия': 5.0}"}], 'named': ['add_grade']}, {'part': 2, 'n': 7, 'title': 'Город по индексу', 'funcs': ['city'], 'runs': [{'in': [], 'out': '10115: Berlin\n04109: Leipzig'}], 'named': ['city']}, {'part': 2, 'n': 8, 'title': 'Курс без падений', 'funcs': ['convert'], 'runs': [{'in': [], 'out': '20 EUR = 21.014 USD\nXYZ: курс не получен'}, {'in': [], 'out': 'USD: курс не получен\nXYZ: курс не получен', 'offline': True}], 'named': ['convert']}, {'part': 3, 'n': 9, 'title': 'Студент по номеру', 'funcs': ['full_name'], 'runs': [{'in': [], 'out': 'Борис Клейн\nNone'}], 'named': ['full_name']}, {'part': 3, 'n': 10, 'title': 'Добавить баллы', 'funcs': ['add_points'], 'runs': [{'in': [], 'out': 'True\nFalse\n53'}], 'named': ['add_points']}, {'part': 3, 'n': 11, 'title': 'Зачислить', 'funcs': ['add_student'], 'runs': [{'in': [], 'out': "1005\n{'first': 'Дана', 'last': 'Фогель', 'points': 0}\nВера\n1001\n{1001: {'first': 'Егор', 'last': 'Ланг', 'points': 0}}"}], 'named': ['add_student']}, {'part': 3, 'n': 12, 'title': 'Кому не хватает', 'funcs': ['below_limit'], 'runs': [{'in': [], 'out': '[1002, 1004]\n[1004]\n[]'}], 'named': ['below_limit']}, {'part': 3, 'n': 13, 'title': 'Номера из ответа сайта', 'funcs': ['keys_to_int'], 'runs': [{'in': [], 'out': "Борис\n[1001, 1002]\n['1001', '1002']"}], 'named': ['keys_to_int']}], 'oral': ['def add(x):\n    x + 10\n\nprint(add(5))', 'def first(numbers):\n    for n in numbers:\n        return n\n\nprint(first([3, 4, 5]))', 'def double(x):\n    print(x * 2)\n\ny = double(4)\nprint(y)', 'def show():\n    print(genders)\n\ndef main():\n    genders = {"male", "female"}\n    show()\n\nmain()', 'def menu(choice):\n    if choice == "1":\n        print("Выдано")\n    elif choice == "2":\n        search()\n\nmenu("1")\nmenu("2")', 'grade = 6.0\nprint(grade > 5.0 and grade < 1.0)']},
     'sr2_2': {'tasks': [{'part': 1, 'n': 1, 'title': 'Тревога по пульсу', 'funcs': ['alarm'], 'runs': [{'in': [], 'out': 'True False False True False'}], 'named': ['alarm']}, {'part': 1, 'n': 2, 'title': 'Сдал экзамен', 'funcs': ['passed'], 'runs': [{'in': [], 'out': 'Сдали: [1.3, 2.0, 4.0]\nВсе оценки: [1.3, 4.7, 2.0, 5.0, 4.0]'}], 'named': ['passed']}, {'part': 1, 'n': 3, 'title': 'Счёт в кафе', 'funcs': ['total'], 'runs': [{'in': [], 'out': 'Итого: 25.5'}], 'named': ['total']}, {'part': 1, 'n': 4, 'title': 'Курсы на день', 'funcs': ['show_day'], 'runs': [{'in': [], 'out': '101 Йога: свободно 7\n102 Бокс: свободно 0\nКурсов: 2\nВ этот день курсов нет'}], 'named': ['show_day']}]},
     'sr2_3': {'tasks': [{'part': 1, 'n': 1, 'title': 'Давление в шинах', 'funcs': ['need_pump'], 'runs': [{'in': [], 'out': 'True False False True False'}], 'named': ['need_pump']}, {'part': 1, 'n': 2, 'title': 'Дорогие покупки', 'funcs': ['expensive'], 'runs': [{'in': [], 'out': 'Дорогие: [12.5, 40.0, 15.0]\nВсе цены: [12.5, 3.0, 10.0, 40.0, 7.5, 15.0]'}], 'named': ['expensive']}, {'part': 1, 'n': 3, 'title': 'Свободные комнаты', 'funcs': ['free_rooms'], 'runs': [{'in': [], 'out': '102: свободно 2\n103: свободно 1\nКомнат: 2\nСвободных комнат нет'}], 'named': ['free_rooms']}], 'starter': '# Самостоятельная СР2-3. Таймер - 20 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. На 15-й минуте - стоп: F5 в check.py и просто Enter (все задачи),\n#    исправь главное и вставь строку «Итог» в самый конец этого файла.\n#    На 20-й минуте отправь sr2_3.py и check_журнал.txt.\n\n# %% Задача 1 «Давление в шинах»\n# need_pump: float -> bool\ndef need_pump(pressure):\n    pass\n\n\nprint(need_pump(1.9), need_pump(2.0), need_pump(2.5),\n      need_pump(2.6), need_pump(2.2))\n\n# %% Задача 2 «Дорогие покупки»\n# expensive: list float -> list\ndef expensive(prices, limit):\n    pass\n\n\nprices = [12.5, 3.0, 10.0, 40.0, 7.5, 15.0]\nbig = expensive(prices, 10)\nprint("Дорогие:", big)\nprint("Все цены:", prices)\n\n# %% Задача 3 «Свободные комнаты»\n# free_rooms: dict -> None\ndef free_rooms(rooms):\n    for number in rooms:\n        room = rooms[number]       # запись этой комнаты: всё о ней бери из room\n        pass\n\n\nrooms = {\n    101: {"places": 2, "taken": 2},\n    102: {"places": 3, "taken": 1},\n    103: {"places": 1, "taken": 0},\n}\nfull = {201: {"places": 2, "taken": 2}}\nfree_rooms(rooms)\nfree_rooms(full)\n'},
@@ -17758,6 +19677,7 @@ def safely(fn, *args):
 
 def static_checks(unit, ctx):
     program = looks_like_program(unit)
+    safely(check_parents, unit)
     safely(check_hidden, unit)
     safely(check_class_code, unit)
     safely(check_class_use, unit)
@@ -17788,6 +19708,8 @@ def static_checks(unit, ctx):
     safely(check_none_contract, unit, ctx)
     safely(check_dead_code, unit)
     safely(check_unbound_self_ref, unit)
+    safely(whole_dict_right, unit)
+    safely(other_record, unit)
     safely(check_chained_compare, unit)
     safely(check_ranges, unit)
     safely(check_tuple_parens, unit)
@@ -17824,6 +19746,7 @@ def static_checks(unit, ctx):
     if unit.cell:
         safely(check_call_before_def, unit)
     if spec_mode(unit):
+        safely(check_class_specs, unit)
         safely(check_specs, unit)
         safely(check_test_structure, unit)
     elif program and not unit.cell:
@@ -17968,6 +19891,8 @@ def check_file(path, selected=None):
             else:
                 safely(check_cell_alone, u, sandbox)
             safely(check_tests_runtime, u, sandbox)
+            if profile is not None and u.cell:
+                safely(check_class_tests, u, sandbox)
             if profile is not None and u.cell:
                 safely(check_examples, u, sandbox, profile)
             safely(check_start_data, ctx, sandbox)
