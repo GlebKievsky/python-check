@@ -28,7 +28,7 @@ JOURNAL = None   # журнал времени (check_журнал.txt): None - 
 import ast, builtins, contextlib, copy, difflib, importlib, importlib.machinery, importlib.util, io, json, keyword, os
 import re, shutil, subprocess, sys, tempfile, textwrap, time, tokenize, traceback, types
 
-VERSION = "28.12.2026-1"
+VERSION = "30.12.2026-1"
 SELF_NAMES = {"check.py", "check_pl3.py", "check_pl4.py"}
 TEMPLATE_FILES = {"veranstaltungsverwaltung.py", "studierendenverwaltung.py", "hausverwaltung.py", "mastermind.py",
                   "bruchrechner.py", "events_lib.py", "students_lib.py", "rent_lib.py"}
@@ -658,6 +658,8 @@ def print_overview(found, selected):
                 sign, tail, style = ("✗" if e else "!"), counts(e, w), ("err" if e else "warn")
             elif title in ORAL_CELLS:
                 sign, tail, style = "·", "устный блиц - не проверяю", "dim"
+            elif title in HALF_NEXT:
+                sign, tail, style = "·", "ещё не начата", "dim"
             elif title not in CODE_CELLS:
                 sign, tail, style = "·", "только комментарии", "dim"
             else:
@@ -767,18 +769,31 @@ def show_results(selected=None, clock=None):
     print_overview(found, selected)
     finish = clock is not None and clock["phase"] != "tasks"
     then = next_function(found) if FUNC_SIGNS and not finish else None
+    waiting = [t for _, _, t in CELLS.get(PROGRAM_NAME[0], []) if t in HALF_NEXT and selected in (None, t)] if not finish else []
     if finish:                  # самостоятельная, 15-я минута прошла: вместо «ГЛАВНОЕ» - шаги финиша
         print_finish(clock, found, selected)
     elif then and found:
         print_rest(found, 0, errors > 0)
+    elif waiting and found and not errors:
+        print_rest(found, 0)
     elif len(found) > 1:
         print_rest(found[1:], errors)
     if finish:
         pass
     elif then:                  # ошибок сейчас нет, но задача не готова: что писать дальше
         print_next(then)
+    elif waiting and not errors:
+        print_half_next(waiting)
     elif found:
         print_main(found[0], errors)
+    elif half_done_words(selected):
+        print()
+        bar("━", "ok")
+        print(paint(" ✓ ГОТОВО", "ok"))
+        bar("━", "ok")
+        print()
+        for text in half_done_words(selected):
+            say(text, " ", "ok")
     else:
         print()
         bar("━", "ok")
@@ -799,6 +814,10 @@ def show_results(selected=None, clock=None):
              paint(f"! {warnings} {plural(warnings, 'совет', 'совета', 'советов')}", "warn" if warnings else "dim"))
     if FUNC_SIGNS:
         total = paint(functions_total(), "ok" if set(FUNC_SIGNS.values()) == {"✓"} else "dim") + ", " + total
+    if HALF_NEXT and selected is not None and not errors and not warnings:
+        total = paint("ещё не начата", "dim")                   # проверена одна ячейка, а в ней пока только заготовка
+    elif HALF_NEXT:
+        total += paint(f", не начато: {len(HALF_NEXT)}", "dim")
     print(paint("Итог:", "bold") + " " + total + (f" (ячейка {cell_name(selected)})" if selected is not None else ""))
 
 
@@ -1300,6 +1319,169 @@ def close_brackets(code):
     return code + closing
 
 
+def cures_line(source, n, new_line):
+    """Читается ли строка n после правки: ошибки чтения нет или она уже ниже."""
+    rows = source.split("\n")
+    rows[n - 1] = new_line
+    try:
+        ast.parse("\n".join(rows))
+    except SyntaxError as exc:
+        return (exc.lineno or 0) > n
+    except ValueError:
+        return False
+    return True
+
+
+PYTHON_WORDS = ("if", "elif", "else", "for", "while", "return", "def", "import", "from", "try", "except", "with", "pass", "break", "continue", "and", "or", "not", "in", "class")
+
+
+def simple_slip(line, code):
+    """Самые простые описки в одной строке: (название, шаги, новая строка или None, строки-образец) или None."""
+    pad, text = line[:len(line) - len(line.lstrip())], code.strip()
+    bare = re.sub(IN_QUOTES, lambda m: " " * len(m.group(0)), text)
+    m = re.search(r"=!(?!=)|=<|=>", bare)
+    if m:
+        right = {"=!": "!=", "=<": "<=", "=>": ">="}[m.group(0)]
+        return f"знаки стоят наоборот: {m.group(0)}", [f"Пишут {right} - сначала {right[0]}, потом =:"], pad + text[:m.start()] + right + text[m.end():], []
+    m = next((m for m in re.finditer(r"(?<![\w.])[A-Z][A-Za-z]+(?!\w)", bare) if m.group(0).lower() in PYTHON_WORDS), None)
+    if m:
+        return f"{m.group(0)} с большой буквы", ["Слова Python пишут маленькими буквами:"], pad + text[:m.start()] + m.group(0).lower() + text[m.end():], []
+    if re.match(r"else\s+if\b", text):
+        return "else if пишется одним словом: elif", ["Замени else if на elif:"], pad + re.sub(r"^else\s+if\b", "elif", text), []
+    m = re.match(r"else\s+((?:return|print|pass|break|continue)\b.*|\w+\s*[-+*/]?=(?!=).*)$", text)
+    if m:
+        return "после else нет двоеточия", ["После else - двоеточие, а то, что под ним, - на следующей строке с отступом:"], None, ["else:", f"    {m.group(1)}"]
+    m = re.match(r"else\s+(?!if\b)([^:]+?)\s*:?$", text)
+    if m:
+        return "у else не бывает условия", ["Условие пишут после elif. А else - это «во всех остальных случаях», у него сразу двоеточие:"], pad + f"elif {m.group(1)}:", []
+    m = re.match(r"return\s*:\s*(\S.*)$", text)
+    if m:
+        return "после return двоеточие не нужно", ["Двоеточие ставят там, где ниже начинается блок с отступом, а return - одна строка:"], pad + f"return {m.group(1)}", []
+    m = re.match(r"((?:if|elif|while|for)\b[^:]*?)\s+((?:return|print|continue|break)\b.*)$", text) if ":" not in bare else None
+    if m:
+        return "после условия нет двоеточия", ["После условия - двоеточие, а то, что под ним, - на следующей строке с отступом:"], None, [f"{m.group(1)}:", f"    {m.group(2)}"]
+    return None
+
+
+def plain_prose(code):
+    """Строка - обычный текст без # и без кавычек: «Ошибка коллеги: при весе 23 ...», «Результат: 0, если ...», «Berechnet den Preis»."""
+    text = code.strip()
+    if re.match(r"(?:Signatur|Parameter|Ergebnis|R(?:ü|ue)ckgabe|Vorbedingung|Nachbedingung|Seiteneffekte?|Nebeneffekte?)\b\s*\w*\s*:", text) or \
+            re.match(r"[A-ZÄÖÜ][a-zäöüß]+(?:\s+[\w.,:;-]+){2,}$", text) and text.split()[0].lower() not in PYTHON_WORDS + ("print",):
+        return True
+    m = re.match(r"^[А-ЯЁа-яё][А-ЯЁа-яё-]*(?:\s+|\s*[:,]\s*)([\w«\"]+)", code.strip())
+    return m is not None and m.group(1) not in ("in", "is", "and", "or", "not", "if", "else", "for")
+
+
+CODE_BEGINS = re.compile(r"\s*(?:(?:if|for|while|return|pass|try|with|raise|def|class)\b|print\(|[A-Za-z_][\w.]*(?:\[[^\]]*\])*\s*=(?!=)|\(?[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)+\)?\s*=(?!=))")
+
+
+def reads(lines):
+    """Читается ли весь текст ячейки."""
+    try:
+        ast.parse("\n".join(lines))
+    except (SyntaxError, ValueError):
+        return False
+    return True
+
+
+def lost_quotes(lines, mark):
+    """Кавычек спецификации нечётное число: где потерялись одни или где лишние - (строка с нуля, название, шаги) или None. Python жалуется
+    на последнюю спецификацию, а виновата может быть первая, поэтому место проверено: с этой правкой весь текст читается."""
+    for h in [k for k, x in enumerate(lines) if re.match(r"\s*(?:def|class)\b", x)]:
+        first = next((k for k in range(h + 1, len(lines)) if lines[k].strip()), None)
+        if first is None:
+            break
+        put = " " * indent_of(lines[first]) + mark
+        if plain_prose(lines[first]) and reads(lines[:first] + [put] + lines[first:]):
+            word = "class" if re.match(r"\s*class\b", lines[h]) else "def"
+            return first, "спецификация без открывающих кавычек", [f"Спецификацию пишут в тройных кавычках сразу под {word}. Поставь над этой строкой:", "    " + put]
+        if lines[first].strip().startswith(mark) and lines[first].count(mark) == 1:
+            code = next((k for k in range(first + 1, len(lines)) if CODE_BEGINS.match(lines[k])), None)
+            last = next((k for k in range((code or 0) - 1, first, -1) if lines[k].strip()), None)
+            if last is not None and not any(mark in x for x in lines[first + 1:code]) and reads(lines[:last + 1] + [put] + lines[last + 1:]):
+                return first, f"не закрыты тройные кавычки {mark}", [f"Кавычки открыты в строке {first + 1} и не закрыты, поэтому код под ними - просто текст. Поставь "
+                                                                   f"закрывающие отдельной строкой под строкой {last + 1}:", "    " + put]
+    extra = next((k for k, x in enumerate(lines) if x.strip() == mark and reads(lines[:k] + lines[k + 1:])), None)
+    if extra is not None:
+        return extra, "лишние тройные кавычки", [f"Спецификация закрылась раньше, чем кончилась. Удали строку {extra + 1}."]
+    return None
+
+
+def bare_text(code, source=""):
+    """Текст без кавычек среди значений: check_equal(f(23), 0, граница 23), annahme_gleich(f(7), 20, TF 7 gleich 20) -> (текст, строка с
+    кавычками) или None. Латиницей - только от трёх слов, если среди них нет слов Python и имён из файла."""
+    parts = re.split(IN_QUOTES, code)
+    for k in range(0, len(parts), 2):
+        m = re.search(r"(?<=[(\[{,=:])(\s*)([А-ЯЁа-яё][\w-]*(?:\s+[\w-]+)+)(?=\s*[,)\]}]|\s*$)", parts[k])
+        latin = re.search(r"(?<=[(\[{,=:])(\s*)([A-Za-zÄÖÜäöüß][\w-]*(?:\s+[\w-]+){2,})(?=\s*[,)\]}]|\s*$)", parts[k]) if m is None else None
+        if latin and not any(w in PYTHON_WORDS + ("is", "lambda", "None", "True", "False") or re.search(rf"(?m)^\s*(?:def\s+)?{re.escape(w)}\s*[=(]", source)
+                             for w in latin.group(2).split()):
+            m = latin
+        if m:
+            return m.group(2), "".join(parts[:k]) + parts[k][:m.start(2)] + f'"{m.group(2)}"' + parts[k][m.end(2):] + "".join(parts[k + 1:])
+    return None
+
+
+def comma_place(code, source, n, start, end):
+    """Где не хватает запятой: check_equal(f(23) 0, "x") -> check_equal(f(23), 0, "x"); имя с пробелом: bag fee(23) -> bag_fee(23).
+    ("comma" | "space", что склеено, новая строка) или None. Только внутри скобок вызова, списка или словаря и только если строка читается."""
+    cuts = [m for m in re.finditer(r"(?<=[\w\"')\]}])\s+(?=[\w\"'(\[{])|(?<=[)\]}\"'])(?=[\w\"'(\[{])", code) if start <= m.start() <= end]
+    quoted = [(m.start(), m.end()) for m in re.finditer(IN_QUOTES, code)]
+    for m in cuts:
+        if any(a < m.start() < b for a, b in quoted):
+            continue
+        left, right = re.search(r"[A-Za-z_]\w*$", code[:m.start()]), re.match(r"[A-Za-z_]\w*", code[m.end():])
+        if left and right:
+            name = f"{left.group(0)}_{right.group(0)}"
+            new = code[:m.start()] + "_" + code[m.end():]
+            if re.search(rf"(?<!\w){name}(?!\w)", source) and cures_line(source, n, new):
+                return "space", name, new
+        depth, opened = 0, None
+        for i in range(m.start() - 1, -1, -1):      # ближайшая открытая скобка слева
+            if any(a < i < b for a, b in quoted):
+                continue
+            if code[i] in ")]}":
+                depth += 1
+            elif code[i] in "([{":
+                if depth == 0:
+                    opened = i
+                    break
+                depth -= 1
+        if opened is None or code[opened] == "(" and not re.search(r"[\w)\]]\s*$", code[:opened]):
+            continue
+        new = code[:m.start()] + ", " + code[m.end():]
+        if cures_line(source, n, new):
+            return "comma", None, new
+    return None
+
+
+def close_inner_call(code, source):
+    """check_equal(bag_fee(23, 0, "x") -> check_equal(bag_fee(23), 0, "x"): у bag_fee один параметр, её скобка закрывается сразу после него."""
+    for m in reversed(list(re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\(", code))):
+        head = re.search(rf"(?m)^\s*def\s+{m.group(1)}\s*\(([^()]*)\)", source)
+        count = len([p for p in re.sub(r"\[[^\]]*\]", "", head.group(1)).split(",") if p.strip()]) if head else 0
+        depth, quote, seen = 0, None, 0
+        for i in range(m.end(), len(code) if count else 0):
+            ch = code[i]
+            if quote:
+                quote = None if ch == quote else quote
+            elif ch in "\"'":
+                quote = ch
+            elif ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif ch == "," and depth == 0:
+                seen += 1
+                if seen == count:
+                    new = code[:i] + ")" + code[i:]
+                    return new if close_brackets(new) == new else None
+    return None
+
+
 def tabs_to_blame(source, exc):
     """Отступы не сходятся из-за знаков Tab (код скопирован из листа): с пробелами вместо них этой ошибки на строке уже нет."""
     if not re.search(r"(?m)^ *\t", source):
@@ -1387,7 +1569,44 @@ def syntax_finding(file, source, exc):
         nonlocal before, after
         before, after = line.strip(), with_comment(new_code, comment).strip()
 
-    if value_in_def(code):                      # СР2-9: заголовок списан с вызова вместе со значениями
+    text = bare_text(code, source)
+    slip = simple_slip(line, code)
+    pad = line[:len(line) - len(line.lstrip())]
+    above = next((x.strip() for x in reversed(lines[:n - 1]) if x.strip()), "")
+    if plain_prose(code) and cures_line(source, n, pad + "# " + line.strip()):
+        mark = "'''" if above.endswith("'''") else '"""'
+        if DEF_LINE.match(above):
+            title = "спецификация без открывающих кавычек"
+            fix += ["Спецификацию пишут в тройных кавычках сразу под def. Поставь над этой строкой:", f"    {pad}{mark}"]
+        elif above.endswith(mark) and not above.startswith("print"):
+            at = next(k for k in range(n - 2, -1, -1) if lines[k].strip())
+            upper = next((x for x in reversed(lines[:at]) if x.strip()), "")
+            opens = above == mark and re.match(r"\s*(?:def|class)\b", upper) is not None        # эти кавычки стоят под def, они открывающие: пары нет выше
+            lost = lost_quotes(lines, mark) if opens else None
+            if lost:
+                n, title, line = lost[0] + 1, lost[1], lines[lost[0]]
+                code, comment = code_and_comment(line)
+                fix += lost[2]
+            elif opens:
+                title = f"не закрыты тройные кавычки {mark}"
+                fix.append(f"Где-то выше открыты {mark} и не закрыты: у каждой спецификации две пары кавычек, сверху и снизу.")
+            else:
+                title = "строка спецификации стоит вне тройных кавычек"
+                fix.append(f"Кавычки {mark} закрылись строкой выше. Перенеси их ниже, под последнюю строку спецификации.")
+        else:
+            title = "обычный текст стоит без #"
+            fix.append("Комментарий начинается с #, иначе Python читает слова как код:")
+            before, after = line.strip(), "# " + line.strip()
+    elif slip and (slip[2] is None or cures_line(source, n, slip[2])):
+        title = slip[0]
+        fix += slip[1] + ["    " + x for x in slip[3]]
+        if slip[2] is not None:
+            replace_line(slip[2])
+    elif text and cures_line(source, n, text[1]):
+        title = f"текст {text[0]} стоит без кавычек"
+        fix.append("Без кавычек Python ищет переменные с такими именами. Поставь кавычки:")
+        replace_line(text[1])
+    elif value_in_def(code):                    # СР2-9: заголовок списан с вызова вместе со значениями
         name, piece = value_in_def(code)
         title = "в скобках def стоит значение, а нужно имя"
         fix.append(f"def описывает функцию: в скобках - имена параметров. Значение {clip_code(piece)} подставит вызов, а в def на его месте - имя" +
@@ -1441,9 +1660,13 @@ def syntax_finding(file, source, exc):
         else:
             fix.append("return пишут только внутри def. Убери его или перенеси строку в функцию.")
     elif "expected ':'" in low:
-        title = "в конце строки нет двоеточия"
-        fix.append("После if, elif, else, for, while, def, class, try, except, with в конце строки нужно двоеточие.")
-        replace_line(code + ":")
+        if code.rstrip().endswith(":") and not cures_line(source, n, code.rstrip() + ":"):
+            title = "Python не понял строку до двоеточия"
+            fix.append("Двоеточие есть, а перед ним, там, куда показывает ^, лишнее слово или не хватает знака.")
+        else:
+            title = "в конце строки нет двоеточия"
+            fix.append("После if, elif, else, for, while, def, class, try, except, with в конце строки нужно двоеточие.")
+            replace_line(code + ":")
     elif "instead of '='" in low or "maybe you meant '=='" in low:
         title = "в условии одно = вместо =="
         fix.append("Сравнение пишется двумя знаками ==, а одно = - это «положить значение в переменную».")
@@ -1457,14 +1680,25 @@ def syntax_finding(file, source, exc):
         replace_line(fixed)
     elif "unterminated triple-quoted" in low:
         title = 'не закрыты тройные кавычки """'
-        fix.append('Где-то выше открыты """ (или \'\'\') и не закрыты. Закрой их теми же тремя кавычками. В '
-                   "docstring спецификации закрывающие \"\"\" стоят отдельной строкой в конце.")
+        lost = lost_quotes(lines, "'''" if "'''" in line else '"""')
+        if lost:
+            n, title, line = lost[0] + 1, lost[1], lines[lost[0]]
+            code, comment = code_and_comment(line)
+            fix += lost[2]
+        else:
+            fix.append('Где-то выше открыты """ (или \'\'\') и не закрыты. Закрой их теми же тремя кавычками. В '
+                       "docstring спецификации закрывающие \"\"\" стоят отдельной строкой в конце.")
     elif "was never closed" in low:
         bracket = re.search(r"'(.)'", msg)
         b = bracket.group(1) if bracket else "("
         title = f"скобка {b} не закрыта"
-        fix.append(f"Каждая открытая скобка {b} должна закрыться. Допиши закрывающую в конце выражения.")
-        replace_line(close_brackets(code))
+        inner = close_inner_call(code, source) if b == "(" else None
+        if inner and cures_line(source, n, inner):
+            fix.append("Скобка закрывается сразу после своих значений, а дальше идут значения для другой функции:")
+            replace_line(inner)
+        else:
+            fix.append(f"Каждая открытая скобка {b} должна закрыться. Допиши закрывающую в конце выражения.")
+            replace_line(close_brackets(code))
     elif "unmatched" in low and "f-string" not in low:
         b = re.search(r"'(.)'", msg)
         title = f"лишняя закрывающая скобка {b.group(1) if b else ')'}"
@@ -1581,6 +1815,13 @@ def syntax_finding(file, source, exc):
                     want = indent_of(head_text) + 4
                     fix += ["    " + head_text.strip(), "    " + "    " + nxt]
                     before, after = line.rstrip(), " " * want + nxt
+        elif "unexpected indent" in low and (m := next((re.match(r"(\s*)else\s*:\s*([^\s#].*)$", lines[j]) for j in range(n - 2, -1, -1) if lines[j].strip()), None)):
+            n = next(j for j in range(n - 2, -1, -1) if lines[j].strip()) + 1       # else: minutes >= 180 и строкой ниже return
+            line = lines[n - 1]
+            code, comment = code_and_comment(line)
+            title = "после else: стоит лишнее"
+            fix.append("else - это «во всех остальных случаях», условие ему не нужно. После двоеточия сразу новая строка:")
+            replace_line(m.group(1) + "else:")
         elif "unexpected indent" in low:
             title = "строка сдвинута вправо больше, чем нужно"
             prev = next((lines[j] for j in range(n - 2, -1, -1) if lines[j].strip()), "")
@@ -1648,13 +1889,29 @@ def syntax_finding(file, source, exc):
             before, after = stripped, re.sub(r"def\s+(\w+)\s*:", r"def \1():", stripped)
         elif exc.offset and exc.lineno == n and 1 < exc.offset <= len(code) and \
                 re.search(r"[\w\"')\]}]\s*$", code[:exc.offset - 1]) and re.match(r"[\w\"'(\[{]", code[exc.offset - 1:]):
-            title = "похоже, пропущена запятая (или знак между двумя значениями)"
-            fix.append("Два значения стоят рядом без запятой. Поставь запятую там, куда показывает ^.")
-            fixed = code[:exc.offset - 1].rstrip() + ", " + code[exc.offset - 1:]
-            replace_line(fixed)
+            place = comma_place(code, source, n, 0, exc.offset)
+            if place and place[0] == "space":
+                title = f"пробел внутри имени {place[1]}"
+                fix.append("Имя пишут слитно, вместо пробела - знак подчёркивания:")
+            elif place:
+                title = "похоже, пропущена запятая (или знак между двумя значениями)"
+                fix.append("Два значения стоят рядом без запятой. Поставь запятую там, куда показывает ^.")
+            else:
+                title = "Python не понял эту строку (invalid syntax)"
+                fix.append("Перед местом, куда показывает ^, чего-то не хватает: двоеточия, запятой, знака или кавычки.")
+            if place:
+                replace_line(place[2])
         elif "forgot a comma" in low:
-            title = "похоже, пропущена запятая"
-            fix.append("Между элементами списка, словаря и значениями в вызове нужна запятая. Смотри, куда показывает ^.")
+            place = comma_place(code, source, n, max(exc.offset - 1, 0), (exc.end_offset or len(code) + 1) - 1 if exc.end_lineno == n else len(code)) \
+                if exc.offset and exc.lineno == n else None
+            if place and place[0] == "space":
+                title = f"пробел внутри имени {place[1]}"
+                fix.append("Имя пишут слитно, вместо пробела - знак подчёркивания:")
+            else:
+                title = "похоже, пропущена запятая"
+                fix.append("Между элементами списка, словаря и значениями в вызове нужна запятая" + (":" if place else ". Смотри, куда показывает ^."))
+            if place:
+                replace_line(place[2])
         elif stripped.startswith(("elif", "else")):
             title = f"{stripped.split()[0].rstrip(':')} без if перед ним"
             fix.append("elif и else стоят сразу после блока своего if и на том же отступе, что if. Проверь отступ "
@@ -2036,6 +2293,21 @@ def check_names(unit, ctx):
         if id(node) in called:
             missing_function_finding(unit, node, ctx, own_names)
             continue
+        line_text = source_line(unit.file, node.lineno)
+        special = {"none": "None", "true": "True", "false": "False"}.get(node.id.lower())
+        typed = {"инт": "int", "стр": "str", "флоат": "float", "лист": "list", "дикт": "dict"}.get(node.id.lower())
+        if typed and isinstance(unit.parent.get(node), ast.Compare):     # type(minutes) != инт
+            add(2, "✗", unit.file, node.lineno, f"{node.id} написано русскими буквами", [f"Слова Python пишут латиницей: {typed}."], "Иначе NameError.", kind="name",
+                key=f"name:{key}", node=node, before=line_text.strip(), after=replace_name(line_text, node.id, typed).strip())
+            continue
+        quoted_text = None if special or not re.search(r"[а-яё]", node.id, re.I) or close_name(node.id, known) else f'"{node.id}"'
+        if special or quoted_text:              # return none; check_equal(bag_fee(23), 0, граница)
+            add(2, "✗", unit.file, node.lineno, f"{node.id} - так Python не поймёт: это слово пишут {special}" if special else
+                f"текст {node.id} стоит без кавычек",
+                [f"{special} - особое слово Python, оно начинается с большой буквы:" if special else "Без кавычек Python ищет переменную с таким именем. Поставь кавычки:"],
+                "Иначе NameError.", kind="name", key=f"name:{key}", node=node, before=line_text.strip(),
+                after=replace_name(line_text, node.id, special or quoted_text).strip())
+            continue
         if node.id in STDLIB_NAMES:
             add(2, "✗", unit.file, node.lineno, f"нет import {node.id}",
                 [f"Добавь в самый верх (файла или ячейки) строку:", f"    import {node.id}"],
@@ -2044,7 +2316,6 @@ def check_names(unit, ctx):
             continue
         others = [g.name for g in funcs_here if g is not fn and node.id in local[g]]
         where_fn = f" в функции {fn.name}" if fn else ""
-        line_text = source_line(unit.file, node.lineno)
         if fn is not None:
             params = params_of(fn)
             loose, rows = unpack_rows(unit.file, fn, node.id, known)
@@ -2106,7 +2377,7 @@ def name_fix(unit, ctx, fn, node, others):
     params = params_of(fn)
     name = node.id
     line_text = source_line(unit.file, node.lineno)
-    came = f"В функцию {fn.name} пришли: {', '.join(params) or 'ничего'}."
+    came = f"В функцию {fn.name} пришли: {', '.join(params)}." if params else f"У функции {fn.name} нет параметров."
     parent = unit.parent.get(node)
     # 1) X[name] = ... - номер новой записи
     if isinstance(parent, ast.Subscript) and parent.slice is node and isinstance(parent.value, ast.Name):
@@ -2242,6 +2513,8 @@ def name_fix(unit, ctx, fn, node, others):
     if name in COUNT_NAMES and any(isinstance(n, (ast.For, ast.While)) for n in own_statements(fn)):
         return [f"{name} - счётчик, а его ещё нет. До цикла напиши {name} = 0, а внутри цикла прибавляй: {name} += 1 (под if, "
                 "который отбирает нужное)."], None, None
+    if not params:
+        return [came + f" Задай {name} перед этой строкой (например, {name} = ...) или передай параметром."], None, None
     return [came + f" Возьми нужное значение оттуда, задай {name} перед этой строкой или передай параметром."], None, None
 
 
@@ -4390,8 +4663,8 @@ def check_unbound_self_ref(unit):
                 before = line.strip()
                 after = left + "= " + replace_name(right.strip(), name, plural_name)
             else:
-                fix.append(f"Справа должно стоять то, откуда берётся значение (параметр функции или другая переменная). "
-                           f"В функцию {fn.name} пришли: {', '.join(params_of(fn)) or 'ничего'}.")
+                fix.append(f"Справа должно стоять то, откуда берётся значение (параметр функции или другая переменная). " +
+                           (f"В функцию {fn.name} пришли: {', '.join(params_of(fn))}." if params_of(fn) else f"У функции {fn.name} нет параметров."))
             add(2, "✗", unit.file, st.lineno, f"справа стоит {name}, а {name} создаётся только в этой строке", fix,
                 "Python упадёт: UnboundLocalError.", kind="unbound", key=f"unbound:{name}",
                 node=uses[0], before=before, after=after)
@@ -6834,7 +7107,7 @@ def check_signature_args(unit):
 FIELD = {
     "sig": re.compile(r"^\s*(сигнатура|signatur|signature)\s*:\s*(.*)$", re.I),
     "param": re.compile(r"^\s*(параметр|parameter|param)\s+([A-Za-z_]\w*)", re.I),
-    "result": re.compile(r"^\s*(результат|ergebnis|rückgabe\w*|rueckgabe\w*|return|returns|nachbedingung)\s*:\s*(.*)$",
+    "result": re.compile(r"^\s*(результаты?|ergebnis|rückgabe\w*|rueckgabe\w*|return|returns|nachbedingung)\s*:\s*(.*)$",
                          re.I),
     "pre": re.compile(r"^\s*(предусловие|vorbedingung|precondition)\s*:\s*(.*)$", re.I),
     "side": re.compile(r"^\s*(побочн\w*\s+эффект\w*|seiteneffekt\w*|nebeneffekt\w*|nebenwirkung\w*)\s*:\s*(.*)$", re.I),
@@ -6923,7 +7196,7 @@ def parse_spec(doc):
             continue
         if section == "other":
             continue
-        if current and raw.startswith((" ", "\t")) and spec.get(current) is not None:
+        if current and spec.get(current) is not None and (raw.startswith((" ", "\t")) or current == "result" and next_answer_row(line)):
             spec[current] += " " + line.strip()
         elif not spec["desc"] and current is None:
             spec["desc"] = line.strip()
@@ -7267,6 +7540,17 @@ def spec_of_function(unit, fn):
                  "вместо TYPE - тип (int, float, str, list, dict ...)."],
                 "Незаполненный шаблон - не спецификация: преподаватель засчитывает только описанное.", kind="specholder",
                 key=f"specholder:{fn.name}", span=text_span(unit.file, holders[0], words[0]))
+        rows = range(doc_node.lineno, doc_node.end_lineno + 1)
+        known = [n for n in rows if any(rx.match(source_line(unit.file, n)) for rx in FIELD.values())]
+        bare = [(n, L[k]) for k in ("sig", "result", "pre", "side") if spec[k] is None and style != "numpy"
+                for n in rows if re.match(rf"\s*{re.escape(L[k])}\b(?!\s*:)", source_line(unit.file, n))]
+        bare = [x for x in bare if known and x[0] > known[0]] or (bare if len(bare) > 1 else [])     # выше пунктов это может быть и описание: «Результат округляет»
+        bare = bare[0] if bare else None
+        if bare is not None:                    # «Предусловие row - целое число»: пункт есть, а двоеточия нет
+            line = source_line(unit.file, bare[0]).strip()
+            add(6, "!", unit.file, bare[0], f"после «{bare[1]}» нет двоеточия", ["Название пункта отделяют двоеточием, иначе строка читается как описание:"], kind="specfields",
+                key=f"specfields:{fn.name}", before=line, after=(line[:len(bare[1])] + ": " + line[len(bare[1]):].lstrip(" -—–.")).strip())
+            continue
         missing = []        # (что не хватает, [строки-заготовки])
         if not spec["desc"]:
             missing.append(("описания", ["(что делает функция - одной строкой)"]))
@@ -13137,7 +13421,14 @@ def clause_condition(text):
             groups.append([])
         groups[-1].append((sign, number, said))
         last = at
-    return groups
+    return [one for g in groups for one in ([[x] for x in g] if never_both(g) else [g])]
+
+
+def never_both(group):
+    """«меньше 1, больше 32» через запятую: такого числа нет, значит, между ними «или»."""
+    top = min((n for s, n, _ in group if s in ("<", "<=")), default=None)
+    low = max((n for s, n, _ in group if s in (">", ">=")), default=None)
+    return len(group) == 2 and top is not None and low is not None and top < low
 
 
 HEAD_WORD = r"(?:если|при|когда|if)\b"
@@ -13145,16 +13436,32 @@ UNIT_WORD = r"(?:\(?[^\W\d]+\.?\)?)?"
 LEAD_WORD = r"(?:(?:возвращает|верн[её]т|отда[её]т|получится|будет|это|число|строка|текст|значение|ответ|цена|плата)\s+)*"
 CLAUSE_HEAD = re.compile(rf"^(?:(?:или|либо|и|а)\s+)?{LEAD_WORD}(?:{ANSWER}\s*{UNIT_WORD}\s*,?\s*[-—:]?\s*(?:{HEAD_WORD}|{ELSE_WORDS})|"
                          rf"(?:в\s+|во\s+всех\s+)?{ELSE_WORDS})")
+NEXT_ANSWER = re.compile(rf",\s+(?=(?:(?:или|либо|и|а)\s+)?(?:{LEAD_WORD}{ANSWER}\s*(?:{UNIT_WORD}\s*,?\s*(?:{HEAD_WORD}|(?:в\s+|во\s+всех\s+)?{ELSE_WORDS})|[-—:]\s)|"
+                         rf"(?:в\s+|во\s+всех\s+)?{ELSE_WORDS}))")
+IF_FIRST = re.compile(rf"^{HEAD_WORD}.*{ANSWER}\W*$")                # «если ряд от 1 до 5 - "бизнес"»: условие впереди ответа
 UNFINISHED_END = re.compile(r"(?:^|\s)(?:если|при|когда|и|или|либо|не|от|до|с|чем|больше|меньше|менее|более|рав\w+|[<>=≤≥]+)$")
+
+
+def next_answer_row(line):
+    """Строка «Результата» без лишнего отступа: «"эконом", если row от 6 до 30» прямо под словом «Результат»."""
+    text = re.sub(rf"^[а-яё]+(?=\s*,?\s*{HEAD_WORD})", '"слово"', line.strip())
+    return bool(CLAUSE_HEAD.match(text) or IF_FIRST.match(text))
+
+
+def plain_words_quoted(text, words):
+    """бизнес, если row от 1 до 5 -> "бизнес", если ...: ответ-слово записан без кавычек."""
+    for v in words:
+        text = re.sub(rf"(?<![\w\"'«]){re.escape(v)}(?=\s*,?\s*(?:[-—:]\s*)?{HEAD_WORD})", lambda m: f'"{v}"', text)
+    return text
 
 
 def result_pieces(file, fn):
     """«Результат» по частям: [(номера строк, текст)]. Часть кончается на «;» или там, где новая строка начинает новый ответ; перенос
     посреди фразы («"хорошо", если» и строкой ниже «75 <= points < 90») часть не рвёт."""
-    out, left = [], None
+    out, left, words = [], None, [v for _, v in constant_returns(fn) if isinstance(v, str) and re.search(r"[^\W\d_]", v)]      # "250" - не слово
     for n, row in spec_rows(file, fn, "result"):
-        for k, piece in enumerate(row.split(";")):
-            piece = piece.strip()
+        for k, piece in enumerate(part for x in row.split(";") for part in NEXT_ANSWER.split(x)):
+            piece = plain_words_quoted(piece.strip(), words)
             if k and left is not None:
                 out.append(left)
                 left = None
@@ -13162,7 +13469,7 @@ def result_pieces(file, fn):
                 continue
             if left is not None:
                 done = left[1].rstrip(" ,.")
-                fresh = CLAUSE_HEAD.match(piece) or re.match(rf"^{HEAD_WORD}", piece) and re.search(rf"^{HEAD_WORD}.*{ANSWER}\W*$", done)
+                fresh = CLAUSE_HEAD.match(piece) or re.match(rf"^{HEAD_WORD}", piece) and IF_FIRST.search(done) or IF_FIRST.match(piece) and not says_when(done)
                 if fresh and not UNFINISHED_END.search(done):
                     out.append(left)
                     left = None
@@ -13183,7 +13490,7 @@ def result_clauses(file, fn):
         m = re.match(rf"^({ANSWER})\s*{UNIT_WORD}\s*,?\s*[-—:]?\s*{HEAD_WORD}\s*(.*)$", text) or \
             re.match(rf"^({ANSWER})\s*[-—:]\s*(.+)$", text)
         back = None if m or other else re.match(
-            rf"^(?:если|при|когда)\s+(.*?)\s*,?\s*(?:->|=>|[-—:=]|то\b|возвращает|верн[её]т)\s*({ANSWER})\s*(?:[^\W\d]+\.?)?$", text)
+            rf"^(?:если|при|когда)\s+(.*?)\s*,?\s*(?:(?:->|=>|[-—:=]|то\b|возвращает|верн[её]т)\s*)+({ANSWER})\s*(?:[^\W\d]+\.?)?$", text)
         if not (other or m or back):
             out.append({"line": rows[0], "rows": rows, "text": text, "value": Ellipsis, "groups": None, "other": False})
             continue
@@ -13205,6 +13512,17 @@ def holds(groups, x):
         tests = [one(s, n) for s, n, _ in g]
         ways.append(False if False in tests else None if None in tests else True)
     return True if True in ways else None if None in ways else False
+
+
+def surely_holds(clause, clear, x, whole):
+    """Как holds, но «до 30» рядом с «больше 30» или «от 31» значит «включительно»: само число никто другой не берёт. Для дробных (whole ложно)
+    так читают только «от 10 до 19; от 20 до 29», а «до 20» рядом с «больше 20» остаётся неясным."""
+    got = holds(clause["groups"], x)
+    if got is None:
+        rest = [c["groups"] for c in clear if c is not clause]
+        if not any(holds(g, x) is True for g in rest) and any(holds(g, x) is False and holds(g, x + 1) is True and (whole or holds(g, x + 0.5) is False) for g in rest):
+            return True
+    return got
 
 
 def constant_returns(fn):
@@ -13266,7 +13584,7 @@ def shown_answer(v):
     return repr(v).replace("'", '"') if isinstance(v, str) else repr(v)
 
 
-def edge_edit(unit, clause, number, take):
+def edge_edit(unit, fn, clause, number, take):
     """Строка спецификации с другой границей. take - число должно подходить под эту строку. (было, стало) или None."""
     for g in clause["groups"]:
         for sign, n, said in g:
@@ -13277,7 +13595,12 @@ def edge_edit(unit, clause, number, take):
                 tail = rf"(?:\s*,?\s*\(?\s*(?:{NO_EDGE}|{WITH_EDGE})\w*\s*\)?)?"
                 m = re.search(rf"(\bот\s+{NUM}\s+)?({re.escape(said)}{tail})", clause["text"])
                 said = m.group(2) if m else said
-                new = f"до {num} включительно" if take else f"и меньше {num}" if m and m.group(1) else f"меньше {num}"
+                ints = isinstance(number, int) and (number_param_only(unit.file, fn) or (0, False))[1]        # целые: «от 1 до 5», а не «от 1 и меньше 6»
+                new = f"до {num} включительно" if take else f"до {number - 1}" if ints and m and m.group(1) else \
+                    f"и меньше {num}" if m and m.group(1) else f"меньше {num}"
+            elif not take and sign == ">=" and re.match(r"(?:от|с)\s", said) and re.search(rf"{re.escape(said)}\s+до\b", clause["text"]) and \
+                    (number_param_only(unit.file, fn) or (0, False))[1]:
+                new = said.replace(num, str(int(number) + 1))
             elif take and sign in ("<", ">"):
                 new = f"{sign}= {num}" if word else f"не {'больше' if sign == '<' else 'меньше'} {num}"
             elif not take and sign in ("<=", ">="):
@@ -13293,6 +13616,20 @@ def edge_edit(unit, clause, number, take):
     return None
 
 
+def edge_next(unit, clause, number):
+    """Целые числа: «от 7 до 30» -> «от 6 до 30», «до 4» -> «до 5», когда рядом стоящее число отвечает так же. (было, стало) или None."""
+    for g in clause["groups"]:
+        for sign, n, said in g:
+            if not (sign == ">=" and n == number + 1 or sign in ("<=", "до") and n == number - 1):
+                continue
+            new = said.replace(re.search(NUM, said).group(0), str(number))
+            line = next((x for x in (source_line(unit.file, r) for r in clause["rows"]) if x.count(said) == 1), None)
+            groups = clause_condition(clause["text"].replace(said, new).split("если", 1)[-1])
+            if line is not None and clause["text"].count(said) == 1 and groups and holds(groups, number) is not False:
+                return line.strip(), line.replace(said, new).strip()
+    return None
+
+
 def short_clause(clause, limit=60):
     """Строка «Результата» для подсказки - без точки в конце."""
     text = clause["text"].strip()
@@ -13301,7 +13638,15 @@ def short_clause(clause, limit=60):
 
 def says_when(text):
     """Есть ли в «Результате» хоть одно условие: «если», «при», знак сравнения, «5 - от 10 до 20»."""
-    return bool(re.search(r"\b(?:если|при|когда|if|иначе|для|за|от|до|в случае|меньше|больше|ниже|выше|равн\w+|остальн\w+)\b|[<>≤≥=]|\s[-—]\s|:", text))
+    return bool(re.search(r"\b(?:если|при|когда|if|иначе|для|за|от|до|в случае|меньше|больше|ниже|выше|равн\w+|остальн\w+|"
+                          r"wenn|falls|sonst|ansonsten|bei|für|von|bis|ab|mindestens|höchstens|kleiner|größer|gleich)\b|[<>≤≥=]|\s[-—]\s|:", text))
+
+
+def names_only(text, values):
+    """В строке одни ответы («"бизнес" или "эконом"») и ни слова, на какой вход какой."""
+    for v in values:
+        text = re.sub(rf"[\"'«]?(?<![\w.]){re.escape(str(v))}(?![\w.])[\"'»]?", " ", text)
+    return not says_when(text) and not re.search(r"\d", text)
 
 
 def result_to_check(unit, fn):
@@ -13349,6 +13694,13 @@ def check_result_lines(unit, sandbox):
         def told_at(line, title, fix, why, key, before=None, after=None):
             add(6, "!", unit.file, line, title, fix, why, kind="specreturn", key=f"specreturn:{fn.name}:{key}", before=before, after=after)
         lost = [(r, v) for r, v in returns if not value_said(v, text)]
+        r, v, have = next(((r, v, m.group(0)) for r, v in lost if isinstance(v, str) and v for m in [re.search(rf"(?<!\w){re.escape(v)}(?!\w)", text, re.I)] if m), (None, None, None))
+        if have is not None:
+            row = next((n for n, _ in rows if have in source_line(unit.file, n)), first)
+            line = source_line(unit.file, row)
+            told_at(row, f"в «{label}» ответ записан как {shown_answer(have)}, а код возвращает {shown_answer(v)}",
+                    ["Большая и маленькая буква - это разный текст. Пиши ответ так, как он стоит в return:"], "", "case", line.strip(), line.replace(have, v, 1).strip())
+            continue
         every = ((task_for(unit, PROFILE[0]) if PROFILE[0] is not None and unit.cell else None) or {}).get("explore", {}).get("returns")
         if lost and (len(returns) > len(lost) or said or every):
             r, v = lost[0]
@@ -13360,6 +13712,14 @@ def check_result_lines(unit, sandbox):
         if len({repr(v) for _, v in returns}) > 1 and not says_when(text):
             r, v = returns[0]
             told_at(first, f"«{label}» называет ответы, но не говорит, когда какой",
+                    [f"К каждому ответу допиши условие. Для {shown_answer(v)} посмотри, когда код доходит до строки {r.lineno}:", f"    {shown_answer(v)}, если ..."],
+                    "По такой спецификации не узнать, что функция ответит на твой вход.", "when")
+            continue
+        kinds = list({repr(v): (r, v) for r, v in returns}.values())
+        both = next((c for c in clauses if whose == "spec" and sum(value_said(v, c["text"]) for _, v in kinds) > 1 and names_only(c["text"], [v for _, v in kinds])), None)
+        if both is not None:
+            r, v = next((r, v) for r, v in kinds if value_said(v, both["text"]))
+            told_at(both["line"], f"«{short_clause(both)}» - не сказано, когда какой ответ",
                     [f"К каждому ответу допиши условие. Для {shown_answer(v)} посмотри, когда код доходит до строки {r.lineno}:", f"    {shown_answer(v)}, если ..."],
                     "По такой спецификации не узнать, что функция ответит на твой вход.", "when")
             continue
@@ -13394,22 +13754,25 @@ def check_result_lines(unit, sandbox):
             real, trouble = run_with(unit, sandbox, fn, (x,))
             if trouble is not None:
                 continue
-            sure = [c for c in clear if holds(c["groups"], x) is True]
-            maybe = [c for c in clear if holds(c["groups"], x) is None]
-            if maybe and not sure and any(holds(c["groups"], x + 1) is True and holds(c["groups"], x + 0.5) is False for c in clear if c not in maybe):
-                sure, maybe = maybe, []         # «от 10 до 19; от 20 до 29»: само 19 здесь входит
+            sure = [c for c in clear if surely_holds(c, clear, x, whole) is True]        # «от 10 до 19; от 20 до 29»: само 19 здесь входит
+            maybe = [c for c in clear if surely_holds(c, clear, x, whole) is None]
+            if maybe and not sure and whole and same_answer(real, maybe[0]["value"]):
+                continue                        # целые числа, «от 6 до 30; иначе None»: так и читают - вместе с 30
             call, got = f"{fn.name}({x!r})", shown_answer(real)
             wrong = sure[0] if sure and not any(same_answer(real, c["value"]) for c in sure) else None      # «3, если не больше 120» после «0,
             twice = [c for c in sure if any(n == x for g in c["groups"] for _, n, _ in g)]                  # если не больше 30» читают по порядку
             other = next((c for c in twice if not same_answer(real, c["value"])), None) if len(twice) > 1 else None
             if other is not None:               # «от 20 до 30 включительно» и тут же «0, если не меньше 30»
-                edit = edge_edit(unit, other, x, False)
+                edit = edge_edit(unit, fn, other, x, False)
                 told_at(other["line"], f"на {x!r} «{label}» обещает сразу два ответа: " + " и ".join(shown_answer(c["value"]) for c in twice[:2]),
                         [f"Запусти {call}: код возвращает {got}. Из второй строки убери само это число" + (":" if edit else ".")],
                         "На один вход - один ответ.", "edge", *(edit or (None, None)))
                 break
             if wrong is not None:
-                edit = edge_edit(unit, wrong, x, False)
+                edit = edge_edit(unit, fn, wrong, x, False)
+                inner = next((y for y in (x + 1, x - 1) if surely_holds(wrong, clear, y, whole) is True), None)
+                if edit and inner is not None and not same_answer(run_with(unit, sandbox, fn, (inner,))[0], wrong["value"]):
+                    edit = None                 # не сходится вся строка, а не одна граница: ответы перепутаны
                 told_at(wrong["line"], f"на {x!r} «{label}» обещает {shown_answer(wrong['value'])}, а код возвращает {got}",
                         [f"Запусти {call} и сравни со строкой «{short_clause(wrong)}». " +
                          (("" if whose == "spec" else "Если прав код, то ") + ("само" if whose == "?" else "Само") + " это число под неё не подходит:" if edit else
@@ -13420,17 +13783,23 @@ def check_result_lines(unit, sandbox):
                 continue
             if maybe:
                 c = maybe[0]
-                edit = edge_edit(unit, c, x, same_answer(real, c["value"]))
+                edit = edge_edit(unit, fn, c, x, same_answer(real, c["value"]))
                 told_at(c["line"], f"«до {x!r}» - непонятно, входит ли само {x!r}",
                         [f"Запусти {call}: код отвечает {got}. Значит, {x!r} сюда {'входит' if same_answer(real, c['value']) else 'не входит'}. Напиши это "
                          "точно:"], "Один прочтёт «до» вместе с границей, другой - без неё.", "edge", *(edit or (None, None)))
                 break
             near = next((c for c in clear if same_answer(real, c["value"]) and any(n == x for g in c["groups"] for _, n, _ in g)), None)
             if near is not None:
-                edit = edge_edit(unit, near, x, True)
+                edit = edge_edit(unit, fn, near, x, True)
                 told_at(near["line"], f"про {name} = {x!r} «{label}» молчит, а код возвращает {got}",
                         [f"Запусти {call}: ответ {got}. А строка «{short_clause(near)}» само это число не берёт" + (". Поправь границу:" if edit else ".")],
                         "Границу проверяют отдельным вызовом: рядом с ней всё сходится.", "edge", *(edit or (None, None)))
+                break
+            beside = next(((c, edit) for c in clear if whole and same_answer(real, c["value"]) for edit in [edge_next(unit, c, x)] if edit), None)
+            if beside is not None:
+                told_at(beside[0]["line"], f"про {name} = {x!r} «{label}» молчит, а код возвращает {got}",
+                        [f"Запусти {call}: ответ {got}. А строка «{short_clause(beside[0])}» это число не берёт. Поправь границу:"],
+                        "Границу проверяют отдельным вызовом: рядом с ней всё сходится.", "edge", *beside[1])
                 break
             if whole_text and not any(c["other"] for c in clauses):
                 told_at(first, f"про {name} = {x!r} «{label}» молчит, а код возвращает {got}",
@@ -13452,14 +13821,24 @@ def sheet_judges(unit, fn):
     return sheet_calls_it(task, fn.name)
 
 
+def refuses_type(clauses):
+    """«None, если ... не целое число»: про неправильный тип «Результат» сказал прямо."""
+    return any(c["value"] is None and re.search(r"\bне\s+(?:целое|целым|число|числом|int\b)", c["text"]) for c in clauses)
+
+
 def promised(unit, fn, values):
     """Что «Результат» обещает на этот вход: ответ или Ellipsis - по словам не понять (или обещано разное)."""
     one = number_param_only(unit.file, fn)
+    if one is not None and len(values) == 1 and not isinstance(values[0], (int, float)):
+        return None if refuses_type(result_clauses(unit.file, fn)) else Ellipsis
     if one is None or len(values) != 1 or not isinstance(values[0], (int, float)) or isinstance(values[0], bool):
         return Ellipsis
     clauses = result_clauses(unit.file, fn)
     known = [c for c in clauses if c["value"] is not Ellipsis]
-    state = [(c, holds(c["groups"], values[0])) for c in known if c["groups"]]
+    if one[1] and isinstance(values[0], float) and refuses_type(known):
+        return None                             # «от 0 до 179» - про целые, а 90.5 - «не целое число»
+    clear = [c for c in known if c["groups"]]
+    state = [(c, surely_holds(c, clear, values[0], one[1])) for c in clear]
     sure = [c for c, h in state if h is True]
     if sure:
         return sure[0]["value"] if len({repr(c["value"]) for c in sure}) == 1 else Ellipsis
@@ -13480,10 +13859,13 @@ def tests_by_result(unit, sandbox):
                 continue
             if not same_answer(want, right):
                 real, trouble = run_with(unit, sandbox, fn, tuple(values))
-                if trouble is None and same_answer(real, right):
+                if trouble is None and same_answer(real, right) and (half_task(unit) or {}).get("kind") != "code":
                     fix_expectation(unit, f, text, want, right, line, "«Результат»")
                 continue
-            made = helper_guard(unit, sandbox, fn, answers) or guard_advice(unit, sandbox, fn, answers) if want is None else None
+            at = next(i for i, x in enumerate(answers) if x[3] == line and x[0] == text)
+            made = answer_fix(unit, sandbox, fn, answers, at, "return")
+            made = made or (helper_guard(unit, sandbox, fn, answers) or guard_advice(unit, sandbox, fn, answers) if want is None else None)
+            made = made or (answer_fix(unit, sandbox, fn, answers, at, "sign") if not f["after"] else None)
             head = f"«Результат» обещает здесь то же, что ждёт тест: {shown_answer(right)}. Значит, ошибка в коде."
             if made:
                 f.update(sign="✗", fix=[head] + made["fix"], before=made["before"], after=made["after"], line=made["line"], why="")
@@ -13494,6 +13876,63 @@ def tests_by_result(unit, sandbox):
             if made or f["after"]:              # остальные тесты этой функции не прошли по той же причине
                 FOUND[:] = [x for x in FOUND if x is f or not any(x is b[3] for b in bad)]
                 break
+
+
+def spec_cases(unit, fn):
+    """Вызовы на границах «Результата» с обещанными ответами - в том же виде, что test_answers: ими проверяют правку, когда тестов мало."""
+    if number_param_only(unit.file, fn) is None:
+        return []
+    edges = {n for c in result_clauses(unit.file, fn) for g in c["groups"] or () for _, n, _ in g}
+    promises = [(x, promised(unit, fn, [x])) for x in sorted({y for e in edges for y in (e - 1, e, e + 1)})]
+    return [(f"{fn.name}({x!r})", [x], want, 0) for x, want in promises if want is not Ellipsis]
+
+
+def answer_fix(unit, sandbox, fn, cases, at, kind):
+    """Случай at отвечает не то, а чинит это правка одной строки: "return" - другой ответ в return, ответ в переменной; "sign" - знак.
+    Годится, только если ни один вызов не стал хуже: {"line", "fix", "before", "after"} или None."""
+    cases = cases + spec_cases(unit, fn)
+    now, want, rows = cases_right(unit, sandbox, fn, cases), cases[at][2], fn_rows(unit, fn)
+    if len(now) != len(cases) or now[at] or fn.col_offset:
+        return None
+    steps, shown = [], shown_answer(want)
+    for st in [x for x in own_statements(fn) if kind == "return" and isinstance(x, (ast.Return, ast.Assign, ast.Expr)) and x.lineno == x.end_lineno]:
+        line, value = source_line(unit.file, st.lineno), st.value
+        if isinstance(st, ast.Expr):
+            if isinstance(value, ast.Call) and call_name(value) == "print" and len(value.args) == 1 and isinstance(value.args[0], ast.Constant):
+                steps.append((st.lineno, "print только показывает ответ на экране. Отдаёт его функция через return:", line,
+                              line[:len(line) - len(line.lstrip())] + f"return {shown}"))
+            continue
+        if isinstance(value, ast.Tuple) and len(value.elts) == 1 and isinstance(value.elts[0], ast.Constant):
+            why = f"Запятая после значения делает из него кортеж ({shown_answer(value.elts[0].value)},). Без запятой:"
+        elif not isinstance(value, ast.Constant):
+            continue
+        elif isinstance(st, ast.Assign):
+            why = f"Ответ положен в переменную {unparse(st.targets[0])}, а из функции не вышел. Отдаёт его return:"
+        elif isinstance(value.value, str) and not isinstance(want, str) and value.value.strip() == str(want):
+            why = f"В кавычках это текст, а обещано {'число' if isinstance(want, (int, float)) else shown}:"
+        else:
+            why = f"Условие верное, а ответ не тот: здесь {shown}, а не {shown_answer(value.value)}:"
+        steps.append((st.lineno, why, line, line[:len(line) - len(line.lstrip())] + f"return {shown}"))
+    for n in ast.walk(fn) if kind == "sign" else ():
+        for k, op in enumerate(n.ops if isinstance(n, ast.Compare) and n.lineno == n.end_lineno else ()):
+            other = {ast.Lt: "<=", ast.LtE: "<", ast.Gt: ">=", ast.GtE: ">"}.get(type(op))
+            if other is None:
+                continue
+            line, left, right = source_line(unit.file, n.lineno), n.left if k == 0 else n.comparators[k - 1], n.comparators[k]
+            a, b = char_col(line, left.end_col_offset), char_col(line, right.col_offset)
+            edge = segment(unit, right if isinstance(right, ast.Constant) or not isinstance(left, ast.Constant) else left)
+            sign = line[a:b].strip()
+            steps.append((n.lineno, f"Знак {sign} {'не берёт' if '=' in other else 'берёт и'} само {edge}. Нужен {other}:", line, line[:a] + line[a:b].replace(sign, other, 1) + line[b:]))
+    best = None
+    for row, why, old, new in steps:
+        got = fn_variant(unit, sandbox, fn, rows[:row - fn.lineno] + [new] + rows[row - fn.lineno + 1:], cases)
+        if len(got) != len(now) or not got[at] or any(a and not b for a, b in zip(now, got)):
+            continue
+        made = {"line": row, "fix": [why], "before": old.strip(), "after": new.strip()}
+        if all(got):
+            return made
+        best = best or made
+    return best
 
 
 def fix_expectation(unit, f, text, want, right, line, judge="спецификация"):
@@ -13905,7 +14344,8 @@ def start_unchanged(unit, fn):
 def check_kept_spec(unit):
     """Тест красный, а поменяли спецификацию: лист просил её не трогать."""
     task = task_for(unit, PROFILE[0]) if PROFILE[0] is not None and unit.cell else None
-    for name, text in ((task or {}).get("start") or {}).items() if (task or {}).get("keep_spec") else ():
+    task = task or {}
+    for name, text in {**(task.get("start") or {}), **(task.get("given") or {})}.items() if task.get("keep_spec") else ():
         fn = unit.funcs.get(name)
         if fn is None or not ast.get_docstring(fn):
             continue
@@ -13930,6 +14370,14 @@ def printing_against_spec(unit, fn, label):
     if not calls:
         return
     st = calls[0]
+    said = next((c for c in calls if len(c.value.args) == 1 and isinstance(c.value.args[0], ast.Constant) and c.lineno == c.end_lineno and
+                 any(c.value.args[0].value == x["value"] and x["value"] is not Ellipsis for x in result_clauses(unit.file, fn))), None)
+    if said is not None:                        # print(0) там, где нужен return 0
+        row = source_line(unit.file, said.lineno).strip()
+        add(6, "!", unit.file, said.lineno, f"{fn.name} печатает ответ, а не возвращает его", ["print только показывает ответ на экране. Отдаёт его функция через return:"],
+            "Тест и программа получат None: напечатанное им не видно.", kind="specside", key=f"specside:{fn.name}", node=said, before=row,
+            after=f"return {shown_answer(said.value.args[0].value)}")
+        return
     add(6, "!", unit.file, st.lineno, f"{fn.name} печатает, а по спецификации не должна",
         [f"На листе «{label}: нет»: функция только отвечает, а печатает программа. Удали строку {st.lineno}:", "    " + source_line(unit.file, st.lineno).strip()],
         "Тест этого не заметит: он видит только то, что функция вернула.", kind="specside", key=f"specside:{fn.name}", node=st)
@@ -14074,6 +14522,529 @@ def check_every_return(unit, sandbox, fn, claims, spot, sample):
             [f"Рядом с границей всё сходится, а на ней самой - не всегда. Вызови {fn.name}({edge!r}) и допиши ответ."], kind="protocol", key=key)
         return True
     return False
+# ============================================================== файл с наполовину готовыми функциями: нет кода, нет тестов или нет спецификации (СР3, формат PL4)
+DOTS = re.compile(r"^\s*(?:\.{2,}|…)?\s*[.;]?\s*$")          # «Результат: ...» - пункт в заготовке ещё не написан
+CASES = {"Результат": ("Результата", "Результате")}           # «возьми из «Результата»», «в «Результате» три границы»
+TEST_SYMPTOMS = {"testfail", "testcrash", "testfloat", "testhang", "cellrun", "runtime", "example"}
+
+
+HALF_NEXT = {}                  # ячейка -> первый шаг: задача ещё не начата (это не ошибка)
+HALF_WORK = {"code": "написать код по спецификации", "tests": "написать тесты по спецификации", "spec": "дописать спецификацию по коду"}
+
+
+def half_task(unit):
+    """Задача, в которой функция дана готовой наполовину: {"kind": "code" | "tests" | "spec", "func", "test", ...} или None."""
+    task = task_for(unit, PROFILE[0]) if PROFILE[0] is not None and unit.cell else None
+    return task.get("half") if task else None
+
+
+def half_sheet(profile):
+    """Лист целиком из таких задач (СР3): в нём свой финиш."""
+    return bool(profile) and any(t.get("half") for t in profile.get("tasks", []))
+
+
+def in_cell(unit, f):
+    return f["file"] == unit.file and cell_of(unit.file, f["line"]) == unit.cell
+
+
+def only_this(unit, *finding, **more):
+    """Все находки ячейки заменить одной: следующий шаг известен точно."""
+    FOUND[:] = [f for f in FOUND if not in_cell(unit, f)]
+    return add(*finding, **more)
+
+
+def first_step(unit, *finding, **more):
+    """Задача ещё не начата: вместо находок - первый шаг, его покажет «ДАЛЬШЕ»."""
+    HALF_NEXT[unit.cell] = only_this(unit, 6, "-", unit.file, *finding, kind="half", key=f"half:{unit.cell}", **more)
+    FOUND.pop()
+
+
+def half_parts(unit, half):
+    """(функция, тест-функция) этой задачи в файле ученика; чего нет - None."""
+    return unit.funcs.get(half["func"]), unit.funcs.get(half.get("test") or "")
+
+
+def spec_words(unit, fn):
+    """Пункты спецификации функции и подписи к ним: (parse_spec, LABELS)."""
+    return parse_spec(ast.get_docstring(fn) or ""), LABELS[spec_style(unit)]
+
+
+def field_row(unit, fn, field):
+    rows = spec_rows(unit.file, fn, field)
+    return rows[0][0] if rows else fn.body[0].lineno
+
+
+def test_statements(fn):
+    """Что написано в тест-функции, кроме pass и пояснения."""
+    return [s for s in fn.body if not isinstance(s, ast.Pass) and not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
+
+
+def loose_checks(unit, fn):
+    """Проверки, написанные не в тест-функции, а прямо в ячейке."""
+    return [st for st in unit.tree.body if isinstance(st, ast.Expr) and isinstance(st.value, ast.Call) and call_name(st.value) != "print" and
+            any(isinstance(a, ast.Call) and call_name(a) == fn.name for a in st.value.args)]
+
+
+def half_start(unit):
+    """Задача ещё не начата: одна находка - первый шаг, без «ошибок» в том, чего он не писал. True - сказано."""
+    half = half_task(unit)
+    fn, test = half_parts(unit, half) if half else (None, None)
+    if fn is None or given_touched(unit) or any(in_cell(unit, f) and f["level"] == 1 for f in FOUND):
+        return False
+    if half["kind"] == "code" and is_empty(fn):
+        last = fn.body[-1]
+        first_step(unit, last.lineno, f"{fn.name} ещё не написана: внутри только {'return' if isinstance(last, ast.Return) else 'pass'}",
+                  ["Спецификация готова, пиши код по ней вместо pass. Каждая строка «Результата» - это свой return. Начни с None: сначала "
+                   "проверь неправильный вход, потом пиши остальные ответы."])
+        return True
+    if half["kind"] == "tests" and test is not None and not test_statements(test) and not loose_checks(unit, fn):
+        params = ", ".join("..." for _ in params_of(fn))
+        first_step(unit, test.lineno, f"в {test.name} ещё нет ни одной проверки",
+                  ["Вместо pass пиши проверки, по одной в строке. Вход выбираешь ты, ожидаемый ответ берёшь из «Результата», третьим идёт название:",
+                   "    " + test_check_line(unit, f"{fn.name}({params})", "...", "...", params)])
+        return True
+    if half["kind"] == "spec":
+        spec, names = spec_words(unit, fn)
+        if spec["result"] is not None and DOTS.match(spec["result"]):
+            n = len([r for r in own_statements(fn) if isinstance(r, ast.Return)])
+            row = field_row(unit, fn, "result")
+            first_step(unit, row, f"«{names['result']}» ещё не написан",
+                      [f"Вместо ... напиши, что функция возвращает и когда. В коде {n} return - значит, и случаев {n}. К каждому допиши, при каких "
+                       f"{' и '.join(params_of(fn))} он бывает."])
+            return True
+    return False
+
+
+def given_touched(unit):
+    return any(f["kind"] == "givencode" and in_cell(unit, f) for f in FOUND)
+
+
+def half_look(unit, sandbox):
+    """Задача начата: проверки именно этого вида и порядок - одна ошибка за раз."""
+    half = half_task(unit)
+    fn, test = half_parts(unit, half) if half else (None, None)
+    if fn is None:
+        return
+    for f in FOUND:                             # спецификация и тесты здесь - само задание
+        if f["kind"] in SPEC_KINDS and f["sign"] == "!" and in_cell(unit, f):
+            f["sign"] = "✗"
+    if half["kind"] == "code":
+        if given_tests_kept(unit, half):
+            unwritten_case(unit, fn)
+    elif half["kind"] == "tests" and test is not None:
+        FOUND[:] = [f for f in FOUND if not (in_cell(unit, f) and f["kind"] in ("mutant", "negtest", "untested", "testfail", "emptytest", "note"))]
+        if tests_elsewhere(unit, fn, test):
+            pass
+        elif not any(f["sign"] == "✗" and in_cell(unit, f) for f in FOUND):
+            border_tests(unit, sandbox, half, fn, test)
+    elif half["kind"] == "spec":
+        FOUND[:] = [f for f in FOUND if not (given_touched(unit) and in_cell(unit, f) and f["kind"] in TEST_SYMPTOMS)]
+        if not any(f["sign"] == "✗" and in_cell(unit, f) for f in FOUND):
+            rest_of_spec(unit, sandbox, fn)
+    half_focus(unit)
+
+
+def half_focus(unit):
+    """Одна ошибка за раз: он чинит первую, следующая проверка покажет следующую. Причина важнее следствия (упавшего теста)."""
+    mine = [f for f in FOUND if in_cell(unit, f)]
+    wrong = [f for f in mine if f["sign"] == "✗"]
+    if wrong:
+        causes = [f for f in wrong if f["kind"] not in TEST_SYMPTOMS] or [f for f in wrong if f["kind"] == "testcrash"] or wrong
+        first = min(causes, key=sort_key)
+        FOUND[:] = [f for f in FOUND if f is first or not any(f is m for m in mine)]
+    else:                                       # тесты прошли, договор сошёлся: «в конце нет return» здесь не ошибка
+        FOUND[:] = [f for f in FOUND if not (any(f is m for m in mine) and f["kind"] in ("noreturn-end", "unusedparam"))]
+
+
+# ------------------------------------------------ нет кода: тесты даны, их не меняют
+def given_tests_kept(unit, half):
+    """Проверки из заготовки на месте? Нет - находка: по ним и судят, готова ли функция. Свои проверки добавлять можно."""
+    for text in half.get("tests", []):
+        origin = ast.parse(text).body[0]
+        mine, rows = unit.funcs.get(origin.name), text.split("\n")
+        if mine is None:
+            only_this(unit, 2, "✗", unit.file, unit.funcs[half["func"]].lineno, f"теста {origin.name} больше нет, а он дан в заготовке",
+                      ["По нему видно, готова ли функция. Верни его под функцию:"] + ["    " + x for x in rows], kind="giventest", key=f"giventest:{unit.cell}")
+            return False
+        have = [ast.dump(s) for s in mine.body]
+        lost = next((s for s in origin.body if ast.dump(s) not in have), None)
+        if lost is None:
+            continue
+        k = origin.body.index(lost)
+        right = "\n".join(rows[lost.lineno - 1:lost.end_lineno]).strip()
+        there = mine.body[k] if k < len(mine.body) and ast.dump(mine.body[k]) not in [ast.dump(s) for s in origin.body] else None
+        single = there is not None and there.lineno == there.end_lineno and lost.lineno == lost.end_lineno
+        FOUND[:] = [f for f in FOUND if not (in_cell(unit, f) and f["kind"] in TEST_SYMPTOMS)]
+        add(2, "✗", unit.file, there.lineno if there is not None else mine.lineno, f"проверка в {origin.name} не такая, как в заготовке",
+            ["Тесты даны вместе со спецификацией, их не подгоняют под код. Верни строку, а исправляй функцию:" if single else
+             "Тесты даны вместе со спецификацией. Верни в них эту строку:"] + ([] if single else ["    " + right]),
+            "Тест не прошёл - значит, ошибается функция.", kind="giventest", key=f"giventest:{unit.cell}",
+            before=source_line(unit.file, there.lineno).strip() if single else None, after=right if single else None)
+        return False
+    return True
+
+
+def unwritten_case(unit, fn):
+    """Тест получил None, потому что до этого случая код ещё не дописан: назвать случай словами «Результата»."""
+    if not falls_off_end(fn.body):
+        return
+    clauses = [c for c in result_clauses(unit.file, fn) if c["value"] is not Ellipsis]
+    for text, values, want, line in test_answers(unit, fn):
+        f = next((f for f in FOUND if f["kind"] == "testfail" and f["file"] == unit.file and f["line"] == line and "получено None" in f["title"]), None)
+        c = next((c for c in clauses if want is not None and same_answer(c["value"], want)), None) if f is not None else None
+        if c is not None:
+            f.update(fix=[f"Этого случая в коде ещё нет: «{short_clause(c, 70)}». Допиши его: условие и свой return."], why="")
+
+
+# ------------------------------------------------ нет тестов: границы из «Результата», обе стороны, найденная ошибка записана
+def answer_borders(unit, fn):
+    """Где ответ меняется по «Результату»: [(23, 24), ...] - последнее число одного случая и первое следующего."""
+    clear = [c for c in result_clauses(unit.file, fn) if c["groups"]]
+    marks = sorted({n for c in clear for g in c["groups"] for _, n, _ in g})
+    if not marks or number_param_only(unit.file, fn) is None:
+        return []
+    out = []
+    for x in sorted({int(n) + d for n in marks for d in (-1, 0)}):
+        a, b = promised(unit, fn, [x]), promised(unit, fn, [x + 1])
+        if a is not Ellipsis and b is not Ellipsis and not same_answer(a, b) and (x, x + 1) not in out:
+            out.append((x, x + 1))
+    return out
+
+
+def asked_checks(unit, sandbox, fn, test):
+    """Проверки fn в его тесте, как они выполнились: [{x, expected, actual, line, name}]. Годятся и проверки в цикле."""
+    ns, _ = fresh_namespace(unit, sandbox)
+    if ns is None or fn.name not in ns or test.name not in ns:
+        return []
+    real, asked, out = ns[fn.name], [], []
+
+    def watched(*args, **named):
+        value = real(*args, **named)
+        asked.append(args + tuple(named.values()))
+        return value
+
+    def check(actual, expected=Ellipsis, name="", *rest):
+        if asked and expected is not Ellipsis and len(asked[-1]) == 1:
+            out.append({"x": asked[-1][0], "expected": expected, "actual": actual, "line": sys._getframe(1).f_lineno, "name": name})
+        asked.clear()
+    ns[fn.name] = watched
+    for name in ASSERT_HELPERS:
+        if name in ns:
+            ns[name] = check
+    run_code(lambda: ns[test.name](), ns, sandbox, files={unit.path}, limit=150000)
+    return out
+
+
+def number_list(items):
+    items = [str(x) for x in items]
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " и " + items[-1]
+
+
+def tests_elsewhere(unit, fn, test):
+    """Проверки написаны, но не так, как в файле: через assert или вне тест-функции. True - сказано."""
+    def tell(line, title, fix, why, **more):
+        FOUND[:] = [f for f in FOUND if not in_cell(unit, f)]
+        add(6, "✗", unit.file, line, title, fix, why, kind="border", key=f"form:{unit.cell}", **more)
+        return True
+    if any(in_cell(unit, f) and f["level"] == 1 for f in FOUND):
+        return False
+    for s in test.body:
+        t = s.test if isinstance(s, ast.Assert) else None
+        if isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], (ast.Eq, ast.Is)) and isinstance(t.left, ast.Call) and call_name(t.left) == fn.name:
+            row, x = source_line(unit.file, s.lineno), ", ".join(unparse(a) for a in t.left.args)
+            return tell(s.lineno, "assert останавливает файл на первой же ошибке", ["Проверка из этого файла печатает ошибку и идёт к следующей строке. Перепиши так каждую:"],
+                        "Тест, который нашёл ошибку коллеги, не должен ронять весь файл.", before=row.strip(),
+                        after=test_check_line(unit, unparse(t.left), unparse(t.comparators[0]), f"граница {x}", x).strip())
+    for c in [n for n in ast.walk(test) if isinstance(n, ast.Call) and call_name(n) in ASSERT_HELPERS and len(n.args) > 1 and n.lineno == n.end_lineno]:
+        a = c.args[0]                           # check_equal(23, 0, "граница 23"): сравнивают само число, функцию не вызвали
+        if isinstance(a, ast.Constant) and isinstance(a.value, (int, float)) and not any(isinstance(x, ast.Call) and call_name(x) == fn.name for x in ast.walk(c)):
+            row, inside_ = source_line(unit.file, c.lineno), a.value in {x for pair in answer_borders(unit, fn) for x in pair}
+            new = row[:char_col(row, a.col_offset)] + f"{fn.name}({a.value!r})" + row[char_col(row, a.end_col_offset):]
+            return tell(c.lineno, f"в проверке нет вызова {fn.name}", [f"Первым ставят ответ функции, а здесь стоит число {a.value!r}" + (":" if inside_ else
+                        f". Вызови функцию: {fn.name}(...).")], "Такой тест сравнивает два числа и функцию не проверяет.", node=a,
+                        before=row.strip() if inside_ else None, after=new.strip() if inside_ else None)
+    loose = loose_checks(unit, fn)
+    if loose:
+        first = source_line(unit.file, loose[0].lineno).strip()
+        return tell(loose[0].lineno, f"{'проверки стоят' if len(loose) > 1 else 'проверка стоит'} вне функции {test.name}",
+                    [f"Перенеси {'их' if len(loose) > 1 else 'её'} внутрь {test.name}" + ("" if test_statements(test) else ", вместо pass") +
+                     ", с отступом 4 пробела (выдели строки и нажми Tab):", f"    def {test.name}():", f"        {first}"],
+                    f"Так все тесты одной функции запускает одна строка: {test.name}().")
+    return False
+
+
+def border_tests(unit, sandbox, half, fn, test):
+    checks = asked_checks(unit, sandbox, fn, test)
+    label = LABELS[spec_style(unit)]["result"]
+    whose, where_in = CASES.get(label, (label, label))
+    swapped = next((f for f in FOUND if in_cell(unit, f) and f["kind"] == "argorder"), None)
+    if swapped is not None:                     # check_equal(0, bag_fee(23), ...): «ожидалось» и «получено» поменялись местами
+        swapped["sign"] = "✗"
+        return
+
+    def tell(line, title, fix, why="", key="border", **more):
+        add(6, "✗", unit.file, line, title, fix, why, kind="border", key=f"{key}:{unit.cell}", span=text_span(unit.file, line, half["test"]), **more)
+    if not checks:
+        params = ", ".join("..." for _ in params_of(fn))
+        tell(test.lineno, f"{test.name} ничего не сравнивает", ["Проверка - это сравнение: слева ответ функции, потом ожидаемый ответ, потом название:",
+                                                                 "    " + test_check_line(unit, f"{fn.name}({params})", "...", "...", params)])
+        return
+    for c in checks:                            # ожидаемое - из спецификации, а не из ответа функции
+        want = promised(unit, fn, [c["x"]])
+        if want is Ellipsis or same_answer(c["expected"], want):
+            continue
+        row, shown = source_line(unit.file, c["line"]), shown_answer(c["expected"])
+        call = f"{fn.name}({c['x']!r})"
+        new = next((row.replace(f"{call}, {q}", f"{call}, {shown_answer(want)}", 1) for q in (shown, repr(c["expected"])) if f"{call}, {q}" in row), None)
+        copied = same_answer(c["expected"], c["actual"])
+        tell(c["line"], f"тест на {c['x']!r} ждёт {shown}, а «{label}» обещает {shown_answer(want)}",
+             ["Ожидаемое берут из спецификации, а не из ответа функции: такой тест проходит и прячет ошибку" + (":" if new else ".") if copied else
+              f"Найди в «{where_in}» строку, под которую подходит {c['x']!r}" + (":" if new else ".")],
+             "Судья - спецификация. По ней и видно, кто ошибся.", "expect", before=row.strip() if new else None, after=new.strip() if new else None)
+        return
+    borders = answer_borders(unit, fn)
+    have = [c["x"] for c in checks if isinstance(c["x"], int) and not isinstance(c["x"], bool)]
+    lost = [x for pair in borders for x in pair if x not in have]
+    if lost:
+        done = sum(1 for a, b in borders if a in have and b in have)
+        n = len(borders)
+        if len(lost) > 2:
+            tell(test.lineno, "границы проверены не все" if done else "ни одна граница ещё не проверена с двух сторон",
+                 [f"Граница - там, где ответ меняется. В «{where_in}» их {n}, с двух сторон проверено {done}. На каждой нужны два теста: последнее число "
+                  "одного случая и первое следующего."], "Ошибка чаще всего прячется ровно на границе.")
+            return
+        pair = next(p for p in borders if lost[0] in p)
+        tell(test.lineno, f"нет теста на {number_list(lost)}" + (f": граница {pair[0]} | {pair[1]} проверена с одной стороны" if len(lost) == 1 else ""),
+             [f"Допиши {'его' if len(lost) == 1 else 'их'}. Ожидаемый ответ возьми из «{whose}»:"] +
+             ["    " + test_check_line(unit, f"{fn.name}({x})", "...", f"граница {x}", str(x)) for x in lost], "Ошибка чаще всего прячется ровно на границе.")
+        return
+    wrong = [c for c in checks if not same_answer(c["actual"], c["expected"])]
+    if wrong:
+        bug_note(unit, fn, test, wrong)
+
+
+def notes_under(unit, test):
+    """Комментарии под запуском тестов: [(строка, текст)]."""
+    calls = [st.lineno for st in unit.tree.body if not isinstance(st, (ast.FunctionDef, ast.ClassDef)) and
+             any(isinstance(n, ast.Name) and n.id == test.name for n in ast.walk(st))]
+    return [(n, " ".join(text.split())) for n, text in comment_blocks(unit) if calls and n > calls[-1]] if calls else []
+
+
+def mentions(text, v):
+    """Названо ли значение v в записи: 23, None, "бизнес", [1, 2]; 0 и 0.0 - одно и то же."""
+    if isinstance(v, str):
+        return v in text
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return any(number_of(n) == v for n in re.findall(r"(?<![\w.,])-?\d+(?:[.,]\d+)?", text))
+    return re.search(rf"(?<!\w){re.escape(repr(v))}(?!\w)", text) is not None
+
+
+def bug_note(unit, fn, test, wrong):
+    """Тест нашёл ошибку коллеги - её записывают словами: вход, что функция вернула, что должна."""
+    notes = notes_under(unit, test)
+    text = " ".join(t for _, t in notes)
+    c = wrong[0]
+    need = (("x", c["x"]), ("got", c["actual"]), ("want", c["expected"]))
+    said = {x: mentions(text, v) for x, v in need}
+
+    def full(words):
+        return all(mentions(words, v) for _, v in need)
+    if all(said.values()) or any(test.lineno < n <= test.end_lineno + 1 and full(t) and re.search(r"вернул|верн[её]т|получ|ошиб|долж|вместо|над[оа]", t, re.I)
+                                 for n, t in comment_blocks(unit)):
+        return
+    for st in unit.tree.body:                   # всё верно, но напечатано, а не записано комментарием
+        x = st.value if isinstance(st, ast.Expr) else None
+        x = x.args[0] if isinstance(x, ast.Call) and call_name(x) == "print" and len(x.args) == 1 else x
+        if isinstance(x, ast.Constant) and isinstance(x.value, str) and full(x.value) and st.lineno == st.end_lineno:
+            add(7, "✗", unit.file, st.lineno, "ошибка коллеги записана, но не комментарием", ["Комментарий начинается с # и ничего не печатает:"], "", kind="note",
+                key=f"note:{unit.cell}", before=source_line(unit.file, st.lineno).strip(), after="# " + " ".join(x.value.split()))
+            return
+    last = max(st.end_lineno for st in unit.tree.body)
+    line = notes[0][0] if notes else last
+    if not notes or re.search(r"\.{3}|…", text) or not any(said.values()):
+        add(7, "✗", unit.file, line, "тест нашёл ошибку коллеги, а она не записана",
+            [f"Вот что показал твой тест (строка {c['line']}): ожидалось {shown_answer(c['expected'])}, получено {shown_answer(c['actual'])}. Допиши "
+             "комментарий под запуском: на каком входе ошибка, что функция вернула и что должна была."] + ([] if notes else ["    # Ошибка коллеги: при ... функция вернула ..., а должна ..."]),
+            "Найти ошибку мало: в отчёте должно быть видно, где она.", kind="note", key=f"note:{unit.cell}")
+        return
+    lost = "входа, на котором ошибка" if not said["x"] else "того, что функция вернула" if not said["got"] else "того, что она должна вернуть"
+    add(7, "✗", unit.file, line, f"в комментарии об ошибке нет {lost}",
+        [f"Сверь его со своим тестом (строка {c['line']}): ожидалось {shown_answer(c['expected'])}, получено {shown_answer(c['actual'])}. Нужны три "
+         "вещи: вход, что вернула, что должна."],
+        "По такой записи ошибку коллеги должны найти, не запуская код.", kind="note", key=f"note:{unit.cell}")
+
+
+# ------------------------------------------------ нет спецификации: предусловие и побочные эффекты
+def range_only(fn, pre):
+    """В предусловии только числа для параметра («row от 1 до 30», «1 <= row <= 30», «целое положительное число»): условия или None."""
+    pre = re.sub(r"\bне\s*отрицательн\w+", "не меньше 0", pre)
+    groups = clause_condition(re.sub(r"(?<!не)(?<!не )\bположительн\w+", "больше 0", pre))
+    return groups if groups else None
+
+
+def guard_says(fn, name, x):
+    """Отвечает ли функция на число x сама, первой проверкой: if row < 1 or row > 30: return None."""
+    for g in answer_guards(fn):
+        try:
+            if eval(compile(ast.Expression(copy.deepcopy(g.test)), "guard", "eval"), {"__builtins__": {}},
+                    {name: x, "type": type, "int": int, "float": float, "str": str, "len": len, "isinstance": isinstance}):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def range_in_precondition(unit, fn, pre, label):
+    """«row от 1 до 30», а на 0 и на 31 функция отвечает None: это «Результат», а не предусловие (лаба 12, heron). True - сказано."""
+    one, groups = number_param_only(unit.file, fn), range_only(fn, pre)
+    if one is None or not groups:
+        return False
+    name, marks = one[0], {n for g in groups for _, n, _ in g}
+    outside = [x for n in marks for x in (n - 1, n, n + 1) if holds(groups, x) is False]
+    if not outside or not all(guard_says(fn, name, x) for x in outside):
+        return False
+    row = field_row(unit, fn, "pre")
+    line, x = source_line(unit.file, row), min(outside, key=abs)
+    ready = pre in line
+    add(6, "!", unit.file, row, f"в «{label}» у {fn.name} лишнее: на {name} = {x} функция отвечает сама",
+        [f"Предусловие - то, что обязан дать тот, кто вызывает, потому что функция этого не проверяет. А числа она проверяет и сама отвечает None: им место в "
+         f"«{CASES.get(LABELS[spec_style(unit)]['result'], ('', LABELS[spec_style(unit)]['result']))[1]}»." + (" Здесь остаётся только то, чего в коде нет:" if ready else "")],
+        "Иначе одна строка разрешает такой вход, а другая запрещает.", kind="specpre", key=f"specpre:{fn.name}", span=text_span(unit.file, row, pre),
+        before=line.strip() if ready else None, after=line.strip().replace(pre, type_precondition(fn, [name]), 1) if ready else None)
+    return True
+
+
+def rest_of_spec(unit, sandbox, fn):
+    """«Результат» верный. Дальше - предусловие, потом побочные эффекты: незаполненное и то, что спорит с кодом."""
+    spec, names = spec_words(unit, fn)
+    pre, side = spec.get("pre"), spec.get("side")
+
+    def tell(field, title, fix, why="", **more):
+        row = field_row(unit, fn, field)
+        add(6, "✗", unit.file, row, title, fix, why, kind="specpre" if field == "pre" else "specside", key=f"half:{field}:{fn.name}",
+            span=text_span(unit.file, row, names[field]), **more)
+    if pre is not None and DOTS.match(pre):
+        tell("pre", f"«{names['pre']}» ещё не написано",
+             ["Предусловие - то, чего функция сама не проверяет и ждёт от того, кто вызывает. Посмотри, какие проверки в коде есть: на них она отвечает "
+              "сама. А что будет, если передать вместо числа текст?"])
+        return
+    one = number_param_only(unit.file, fn)
+    if pre is not None and NO_EFFECT.match(pre) and one is not None and not any(asks_type(n.test) for n in own_statements(fn) if isinstance(n, ast.If)):
+        _, trouble = run_with(unit, sandbox, fn, ("5",))
+        if trouble and "TypeError" in trouble:
+            row = field_row(unit, fn, "pre")
+            line = source_line(unit.file, row)
+            tell("pre", f"«{names['pre']}: {pre.strip()}», а {fn.name}(\"5\") падает с TypeError",
+                 [f"Проверки типа в коде нет. Значит, о том, чтобы {one[0]} было числом, должен позаботиться тот, кто вызывает:"],
+                 "Без предусловий обходится только функция, которая отвечает на любой вход.", before=line.strip(),
+                 after=line.strip().replace(pre.strip(), type_precondition(fn, [one[0]]), 1))
+            return
+    if pre and one is not None and not NO_EFFECT.match(pre) and not re.search(r"цел|числ|\bint|\bfloat|\bтип|не\s+(?:строк|текст|str)|Zahl|ganz", pre, re.I) and \
+            not any(asks_type(n.test) for n in own_statements(fn) if isinstance(n, ast.If)):
+        _, trouble = run_with(unit, sandbox, fn, ("5",))
+        if trouble and "TypeError" in trouble:
+            line = source_line(unit.file, field_row(unit, fn, "pre"))
+            ready = pre.strip() in line
+            tell("pre", f"в «{names['pre']}» нет главного: {fn.name}(\"5\") падает с TypeError",
+                 [f"Проверки типа в коде нет. Значит, о том, чтобы {one[0]} было числом, должен позаботиться тот, кто вызывает" + (":" if ready else ".")],
+                 "На остальное функция отвечает сама, это уже сказано в «Результате».", before=line.strip() if ready else None,
+                 after=line.strip().replace(pre.strip(), type_precondition(fn, [one[0]]), 1) if ready else None)
+            return
+    if side is not None and DOTS.match(side):
+        tell("side", f"«{names['side']}» ещё не написаны",
+             ["Что функция делает, кроме return: печатает, спрашивает, меняет список или файл? Смотри только на строки внутри функции. Если ничего - так и "
+              f"напиши: {names['none']}."])
+        return
+    if side and not NO_EFFECT.match(side) and not side_effects(fn) and not re.search(
+            r"^\s*(?:нет|none|keine?)\b|отсутств|\bничего\b|\bбез\b|\bне\s+(?:печата|меня|вывод|изменя|спрашив)", side, re.I):
+        row = field_row(unit, fn, "side")
+        line = source_line(unit.file, row)
+        tell("side", f"{fn.name} сама ничего не печатает и не меняет", ["Ответ через return - это «Результат». Побочный эффект - то, что функция делает кроме него: печатает, меняет "
+                                                                                       "список или файл. Здесь такого нет:" if re.search(r"возвра|return", side, re.I) else
+                                                                                       "Печатает программа под функцией, а внутри функции только if и return:"],
+             "Побочный эффект - то, что делает сама функция.", before=line.strip(), after=line.strip().replace(side, names["none"], 1) if side in line else None)
+
+
+# ------------------------------------------------ финиш: если одна готовая правка чинит файл, стирать всю функцию не нужно
+def half_ready_fix(found, clock, key):
+    """Находка задачи key с готовой правкой, если файл из-за неё не запускается, а времени на одну правку хватает."""
+    if not half_sheet(PROFILE[0]) or DRILL_END - clock["sec"] < 120:
+        return None
+    title = next((t for k, t, _ in clock["states"] if k == key), None)
+    span = next(((a, b) for a, b, t in CELLS.get(PROGRAM_NAME[0], []) if t == title), None)
+    mine = [f for f in found if f["sign"] == "✗" and span and f["line"] and span[0] <= f["line"] <= span[1]]
+    f = mine[0] if mine else None
+    return f if f is not None and (f.get("after") or any(x.startswith("    ") for x in f["fix"])) else None
+
+
+def print_ready_fix(ready, key, line, etype, step):
+    """Шаг финиша: файл падает, но причина известна точно и правка готова."""
+    say_step(step, f"Задача {key} ломает весь файл (строка {line}, {etype}). Чинит её одна правка:")
+    block = []
+    for item in [x for x in ready["fix"] if not x.startswith("Python пишет")] + [""]:
+        if item.startswith("    "):
+            block.append(item[4:])
+            continue
+        if block:
+            code_lines(block, "     ")
+            block = []
+        if item:
+            say(item, "    ")
+    if ready.get("after"):
+        print("    " + paint("Было: ", "was") + " " + spy_paint(ready["before"], at=code_at(ready))[0])
+        print("    " + paint("Стало:", "now") + " " + spy_paint(ready["after"], at=code_at(ready))[0])
+    say("Потом Ctrl+S. Не вышло за минуту - отмени правку (Ctrl+Z, на Mac - Cmd+Z), замени код этой функции на pass, и Ctrl+S.", "    ")
+
+
+def half_undo(head):
+    """Готовой правки нет: под спецификацией остаётся одна строка pass. (имя, отступ) или None - функция не из таких."""
+    for t in (PROFILE[0] or {}).get("tasks", []):
+        half = t.get("half") or {}
+        if half.get("kind") == "code" and half["func"] == head[0]:
+            return True
+    return False
+
+
+def half_done_words(selected):
+    """После ✓ в одной задаче: какая следующая. [(текст, стиль)] или []."""
+    prof = PROFILE[0]
+    keys = {title: key for key, title in cell_keys(CELLS.get(PROGRAM_NAME[0], []))}
+    if not half_sheet(prof) or selected is None or keys.get(selected) is None:
+        return []
+    order = [t for t in prof["tasks"] if t.get("half")]
+    k = next((i for i, t in enumerate(order) if str(t["n"]) == keys[selected]), None)
+    if k is None:
+        return []
+    if k + 1 < len(order):
+        t = order[k + 1]
+        return [f"Задача {order[k]['n']} готова. Следующая - задача {t['n']} {quoted(t['title'])}: {HALF_WORK[t['half']['kind']]}."]
+    return [f"Задача {order[k]['n']} готова."]
+
+
+def print_half_next(titles):
+    """Вместо «ГЛАВНОЕ»: ошибок нет, а эту задачу он ещё не начал."""
+    title = titles[0]
+    f = HALF_NEXT[title]
+    print()
+    bar("━", "ok")
+    print(paint(f" ДАЛЬШЕ — {cell_name(title)[:1].lower() + cell_name(title)[1:]}", "ok"))
+    bar("━", "ok")
+    print()
+    if f["line"]:
+        show_line(f)
+        print()
+    say(cap(f["title"]) + ".", " ")
+    print_fix(f)
+    print()
+    print(" " + paint("Потом:", "bold") + " Ctrl+S в своём файле → снова F5 здесь.")
+
+
+def half_extra(found, clock):
+    """Файл запускается, все задачи проверены, время ещё есть: одна готовая правка или None."""
+    if not half_sheet(PROFILE[0]) or DRILL_END - clock["sec"] < 60:
+        return None
+    return next((f for f in found if f["sign"] == "✗" and f.get("after")), None) or \
+        next((f for f in found if f["sign"] == "✗" and f["kind"] == "note"), None)
 # ============================================================== закрытые данные, счётчик класса, свои операторы (лаба 17)
 OPERATORS = {"__add__": "+", "__sub__": "-", "__mul__": "*", "__eq__": "==", "__lt__": "<", "__gt__": ">", "__le__": "<=",
              "__ge__": ">="}
@@ -17572,10 +18543,15 @@ def check_mutants(unit, sandbox, tests, outcome):
             boundary = any(op in before for op in ("<", ">", "==", "!=")) or before.strip("-").isdigit()
             plain = ", ".join(repr(a) for a in args if not isinstance(a, (dict, list))) or shown_args
             label = f"граница {plain}" if boundary else f"случай {plain}"
-            fix += [f"Добавь в тест такую проверку ({short_repr(value)} - это ответ твоей функции сейчас; сверь его "
-                    "со спецификацией):",
-                    "    " + test_check_line(unit, f"{fn.name}({shown_args})", short_repr(value, 80), label,
-                                             shown_args)]
+            right = promised(unit, fn, list(args))      # ответ функции может быть и неверным: тест с ним спрятал бы ошибку
+            if right is not Ellipsis and not same_answer(right, value):
+                fix += [f"Добавь в тест такую проверку. Ожидаемый ответ - из спецификации: {short_repr(right)}, а функция сейчас отвечает "
+                        f"{short_repr(value)}, и тест это покажет:"]
+                value = right
+            else:
+                fix += [f"Добавь в тест такую проверку ({short_repr(value)} - это ответ твоей функции сейчас; сверь его "
+                        "со спецификацией):"]
+            fix.append("    " + test_check_line(unit, f"{fn.name}({shown_args})", short_repr(value, 80), label, shown_args))
         else:
             fix.append(f"Добавь тест, где «{before}» и «{after}» дают разный ответ - обычно это вход ровно на границе "
                        "(равенство).")
@@ -21506,7 +22482,7 @@ def spec_size(fn):
 
 def spec_is_task(profile):
     """В лабах 11-15 лист требует у каждой функции типы и полную спецификацию: без них пункт не засчитывают."""
-    if not re.fullmatch(r"lab1[1-5]|rno3", lab_key(profile)):
+    if not re.fullmatch(r"lab1[1-5]|rno3|sr3_\d+", lab_key(profile)):
         return
     file, extra = PROGRAM_NAME[0], []                       # extra - (первая строка, последняя) функций, которые описаны в другой ячейке
     for task in profile["tasks"]:
@@ -22790,6 +23766,11 @@ def guard_steps(unit, fn, conds, kind):
             if not (isinstance(n, ast.Compare) and len(n.ops) == 1):
                 continue
             left, right = segment(unit, n.left), segment(unit, n.comparators[0])
+            whole_type = next((c for c in conds if kind == "type" and c.startswith(f"{left} != ")), None)
+            if whole_type and isinstance(n.ops[0], (ast.Eq, ast.Is)) and isinstance(n.comparators[0], ast.Name) and right in KNOWN_TYPES:
+                new = edit(n, whole_type)       # type(x) == str: отсеян только текст, а 90.5 прошло
+                yield (swap(g.lineno, new), g.lineno, [f"{left} == {right} ловит только один неправильный тип. Спрашивай не «это {right}?», а «это не "
+                                                       f"{whole_type.split(' != ')[1]}?» - тогда отсеется всё остальное:"], old.strip(), new.strip())
             for sign, others in (("==", ["!="]), ("!=", ["=="]), ("<=", ["<"]), ("<", ["<=", ">"]), (">", ["<", ">="]),
                                  (">=", ["<", ">"]), ("is", ["!="]), ("is not", ["=="])):
                 if sign != {ast.Eq: "==", ast.NotEq: "!=", ast.LtE: "<=", ast.Lt: "<", ast.Gt: ">", ast.GtE: ">=", ast.Is: "is",
@@ -23103,6 +24084,8 @@ def check_type_words(unit):
         is_type = isinstance(left, ast.Call) and call_name(left) == "type"
         if is_type and isinstance(right, ast.Constant) and right.value in KNOWN_TYPES:
             lines.setdefault(n.lineno, []).append((right, right.value, "quoted", segment(unit, left)))
+        elif is_type and isinstance(right, ast.Call) and call_name(right) == "type" and len(right.args) == 1 and isinstance(right.args[0], ast.Name) and right.args[0].id in words:
+            lines.setdefault(n.lineno, []).append((right, right.args[0].id, "twice", segment(unit, left)))
         elif not is_type and isinstance(right, ast.Name) and right.id in words and isinstance(left, (ast.Name, ast.Subscript)) and \
                 not (isinstance(left, ast.Name) and (left.id in holds_type or left.id in KNOWN_TYPES)):
             lines.setdefault(n.lineno, []).append((left, f"type({segment(unit, left)})", "bare", right.id))
@@ -23111,7 +24094,9 @@ def check_type_words(unit):
         for node, text, _, _ in sorted(places, key=lambda x: -x[0].col_offset):
             new = new[:char_col(line, node.col_offset)] + text + new[char_col(line, node.end_col_offset):]
         node, text, how, word = min(places, key=lambda x: x[0].col_offset)
-        if how == "quoted":
+        if how == "twice":                      # type(minutes) != type(int)
+            title, fix = f"type({text}) - это не {text}: {word} никогда ему не равно", ["Справа нужно само название типа, без type(...):"]
+        elif how == "quoted":
             title, fix = f"тип в кавычках: {word} никогда не равно тексту \"{text}\"", ["Название типа пишут без кавычек:"]
         else:
             title = f"{segment(unit, node)} сравнивается со словом {word}, а не проверяется его тип"
@@ -23195,6 +24180,8 @@ def stale_precondition(unit, fn, spec, label, doc_node):
     against = {">=": "меньше ", ">": "не больше ", "<=": "больше ", "<": "не меньше ", "!=": "равно "}
     asked = re.findall(r"([A-Za-z_]\w*)\s*(>=|<=|!=|>|<)\s*(-?\d+(?:\.\d+)?)", pre)
     idle = [(p, op, num) for p, op, num in asked if (p, against[op] + num) in guarded]
+    if (not idle or re.search(r"\d\s*(?:<=|<|≤)\s*[A-Za-z_]", pre)) and range_in_precondition(unit, fn, pre, label):
+        return                                  # «row от 1 до 30», «1 <= row <= 30»
     if not idle or part_of_precondition(unit, fn, pre, idle, asked, label, doc_node):
         return                                  # в предусловии есть и то, чего функция не проверяет: лишнее - только часть
     row = next((n for n in range(doc_node.lineno, doc_node.end_lineno + 1) if pre[:12] in source_line(unit.file, n)), doc_node.lineno)
@@ -23279,7 +24266,7 @@ def print_skeleton(task, missing):
 
 
 # ---------------------------------------------------------------- строка def
-ORDINAL = ("первым", "вторым", "третьим", "четвёртым", "пятым", "шестым")
+ORDINAL_BY = ("первым", "вторым", "третьим", "четвёртым", "пятым", "шестым")
 
 
 def late_functions(unit, task):
@@ -23317,7 +24304,7 @@ def check_headers(unit, task):
         else:
             k = next(i for i, (a, b) in enumerate(zip(have, need)) if a != b)
             title = f"в def {name} другой порядок параметров, чем в вызове"
-            fix = [f"Значения приходят по порядку. {cap(ORDINAL[k])} программа передаёт {need[k]}, а у тебя там {have[k]} - они перепутаются. Как на листе:"]
+            fix = [f"Значения приходят по порядку. {cap(ORDINAL_BY[k])} программа передаёт {need[k]}, а у тебя там {have[k]} - они перепутаются. Как на листе:"]
         ready = re.fullmatch(r"def\s+\w+\s*\([^()]*\)[^#]*:\s*(?:#.*)?", line.strip()) is not None
         add(2, "✗", unit.file, fn.lineno, title, fix + ([] if ready else [f"    {header_of(name)}"]), f"Вызов в программе: строка {call}." if call else "",
             kind="header", key=f"header:{name}", before=line.strip() if ready else None, after=header_of(name) if ready else None)
@@ -23431,7 +24418,7 @@ def dict_edits(unit, task, fn):
             for k, arg in enumerate(n.args[:len(takes)]):
                 for v in sorted(set(known), key=lambda v: (v != takes[k], v)):
                     if unparse(arg) != v:
-                        put("argvar", arg, v, f"{call_name(n)} ждёт {ORDINAL[k]} значением {takes[k]}, а ты передаёшь {segment(unit, arg)}:")
+                        put("argvar", arg, v, f"{call_name(n)} ждёт {ORDINAL_BY[k]} значением {takes[k]}, а ты передаёшь {segment(unit, arg)}:")
     return out
 
 
@@ -24298,6 +25285,7 @@ PROFILES = {
     'sr2_7': {'tasks': [{'part': 1, 'n': 1, 'title': 'Зарплата за неделю', 'funcs': ['week_sum', 'tax', 'net_pay'], 'runs': [{'in': [], 'out': '270.0\n440.0\n528.44\n0'}], 'named': ['week_sum', 'tax', 'net_pay']}, {'part': 1, 'n': 2, 'title': 'Спортзал', 'funcs': ['book', 'free_trainings'], 'runs': [{'in': [], 'out': 'Нет такой тренировки\nМест нет\nЗаписано, осталось 0\n22 Бокс: свободно 2\nВсего тренировок: 1\nСвободных мест нет'}], 'named': ['book', 'free_trainings']}], 'starter': '# Самостоятельная СР2-7. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. После каждой правки - F5 в check.py и номер\n#    задачи: ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - переходи к следующей задаче. Если\n#    файл из-за неё не запускается, замени тело этой функции на pass.\n# 4. Обе задачи ✓ или таймер зазвенел - финиш: F5 в check.py и просто\n#    Enter, сделай то, что он скажет. Потом отправь sr2_7.py и\n#    check_журнал.txt.\n\n# %% Задача 1 «Зарплата за неделю»\n# week_sum: list -> float\ndef week_sum(pays):\n    pass\n\n\n# tax: float -> float\ndef tax(total):\n    pass\n\n\n# net_pay: list -> float\ndef net_pay(pays):\n    pass\n\n\nprint(net_pay([120.0, 150.0]))\nprint(net_pay([300.0, 200.0]))\nprint(net_pay([250.0, 250.0, 100.5]))\nprint(net_pay([]))\n\n# %% Задача 2 «Спортзал»\n# book: dict int -> str\ndef book(trainings, number):\n    pass\n\n\n# free_trainings: dict -> None\ndef free_trainings(trainings):\n    pass\n\n\ntrainings = {\n    21: {"title": "Йога", "places": 2, "booked": 2},\n    22: {"title": "Бокс", "places": 5, "booked": 3},\n    24: {"title": "Пилатес", "places": 1, "booked": 0},\n}\nprint(book(trainings, 23))\nprint(book(trainings, 21))\nprint(book(trainings, 24))\nfree_trainings(trainings)\nfree_trainings({7: {"title": "Тест", "places": 1, "booked": 1}})\n'},
     'sr2_8': {'tasks': [{'part': 1, 'n': 1, 'title': 'Прокат велосипедов', 'funcs': ['cost', 'count_free', 'rent', 'show_free'], 'runs': [{'in': [], 'out': '20.0\n27.0\n25.92\n7\nНет такого велосипеда\nВсе выданы\nВыдан, к оплате 16.0\nВыдан, к оплате 12.69\n51 Городской: свободно 1\n54 Детский: свободно 4\nВсего свободно: 5\nСвободных нет'}], 'named': ['cost', 'count_free', 'rent', 'show_free'], 'steps': [{'code': 'print(cost(10.0, 2))', 'func': 'cost', 'out': '20.0', 'before': {}, 'after': {}, 'row': 0}, {'code': 'print(cost(10.0, 3))', 'func': 'cost', 'out': '27.0', 'before': {}, 'after': {}, 'row': 1}, {'code': 'print(cost(4.8, 6))', 'func': 'cost', 'out': '25.92', 'before': {}, 'after': {}, 'row': 2}, {'code': 'print(count_free(bikes))', 'func': 'count_free', 'out': '7', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'row': 3}, {'code': 'print(rent(bikes, 53, 1))', 'func': 'rent', 'out': 'Нет такого велосипеда', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'row': 4}, {'code': 'print(rent(bikes, 52, 1))', 'func': 'rent', 'out': 'Все выданы', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'row': 5}, {'code': 'print(rent(bikes, 51, 2))', 'func': 'rent', 'out': 'Выдан, к оплате 16.0', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'row': 6}, {'code': 'print(rent(bikes, 54, 3))', 'func': 'rent', 'out': 'Выдан, к оплате 12.69', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 4}}"}, 'row': 7}, {'code': 'show_free(bikes)', 'func': 'show_free', 'out': '51 Городской: свободно 1\n54 Детский: свободно 4\nВсего свободно: 5', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 4}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 4}}"}, 'row': 8}, {'code': "show_free({7: {'title': 'Тест', 'price': 5.0, 'free': 0}})", 'func': 'show_free', 'out': 'Свободных нет', 'before': {}, 'after': {}, 'row': 11}], 'answers': {'cost': [['(10.0, 2)', '20.0'], ['(10.0, 3)', '27.0'], ['(4.8, 6)', '25.92'], ['(8.0, 2)', '16.0'], ['(4.7, 3)', '12.69']], 'count_free': [["({51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}},)", '7'], ["({51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 4}},)", '5'], ["({7: {'title': 'Тест', 'price': 5.0, 'free': 0}},)", '0']]}, 'uses': {'rent': ['cost'], 'show_free': ['count_free']}, 'percents': [10], 'numbers': [2, 3, 10]}], 'starter': '# Самостоятельная СР2-8. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Пиши функции по порядку. Написал функцию - F5 в check.py: ✓ -\n#    дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты функция не выходит - переходи к следующей.\n# 4. Таймер зазвенел - финиш: F5 в check.py и сделай то, что он скажет.\n#    Потом отправь sr2_8.py и check_журнал.txt.\n\n# %% Задача 1 «Прокат велосипедов»\n# cost: float int -> float\ndef cost(price, days):\n    pass\n\n\n# count_free: dict -> int\ndef count_free(bikes):\n    pass\n\n\n# rent: dict int int -> str\ndef rent(bikes, number, days):\n    pass\n\n\n# show_free: dict -> None\ndef show_free(bikes):\n    pass\n\n\nbikes = {\n    51: {"title": "Городской", "price": 8.0, "free": 2},\n    52: {"title": "Горный", "price": 12.5, "free": 0},\n    54: {"title": "Детский", "price": 4.7, "free": 5},\n}\nprint(cost(10.0, 2))\nprint(cost(10.0, 3))\nprint(cost(4.8, 6))\nprint(count_free(bikes))\nprint(rent(bikes, 53, 1))\nprint(rent(bikes, 52, 1))\nprint(rent(bikes, 51, 2))\nprint(rent(bikes, 54, 3))\nshow_free(bikes)\nshow_free({7: {"title": "Тест", "price": 5.0, "free": 0}})\n'},
     'sr2_9': {'tasks': [{'part': 1, 'n': 1, 'title': 'Лавка героев', 'funcs': ['add_gold', 'total_price', 'buy', 'show_gold'], 'runs': [{'in': [], 'out': "{'Рыцарь': 14, 'Маг': 7, 'Эльф': 8}\nДва щита и зелье: 9\nРыцарь - куплено за 5, осталось 9\nМаг - не хватает золота\nГном - нет такого героя\nМаг - куплено за 7, осталось 0\nРыцарь - не хватает золота\nРыцарь: 9\nМаг: 0\nЭльф: 8"}], 'named': ['add_gold', 'total_price', 'buy', 'show_gold'], 'steps': [{'code': "add_gold(gold, 'Маг', 3)", 'func': 'add_gold', 'out': '', 'before': {'gold': "{'Рыцарь': 14, 'Маг': 4}"}, 'after': {'gold': "{'Рыцарь': 14, 'Маг': 7}"}, 'row': 0}, {'code': "add_gold(gold, 'Эльф', 8)", 'func': 'add_gold', 'out': '', 'before': {'gold': "{'Рыцарь': 14, 'Маг': 7}"}, 'after': {'gold': "{'Рыцарь': 14, 'Маг': 7, 'Эльф': 8}"}, 'row': 0}, {'code': "print('Два щита и зелье:', total_price(prices, ['щит', 'щит', 'зелье']))", 'func': 'total_price', 'out': 'Два щита и зелье: 9', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}"}, 'row': 1}, {'code': "print('Рыцарь', '-', buy(prices, gold, 'Рыцарь', ['щит', 'зелье']))", 'func': 'buy', 'out': 'Рыцарь - куплено за 5, осталось 9', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 14, 'Маг': 7, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'row': 2}, {'code': "print('Маг', '-', buy(prices, gold, 'Маг', ['щит', 'щит']))", 'func': 'buy', 'out': 'Маг - не хватает золота', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'row': 3}, {'code': "print('Гном', '-', buy(prices, gold, 'Гном', ['зелье']))", 'func': 'buy', 'out': 'Гном - нет такого героя', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'row': 4}, {'code': "print('Маг', '-', buy(prices, gold, 'Маг', ['меч', 'зелье']))", 'func': 'buy', 'out': 'Маг - куплено за 7, осталось 0', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'row': 5}, {'code': "print('Рыцарь', '-', buy(prices, gold, 'Рыцарь', ['меч', 'щит']))", 'func': 'buy', 'out': 'Рыцарь - не хватает золота', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'row': 6}, {'code': 'show_gold(gold)', 'func': 'show_gold', 'out': 'Рыцарь: 9\nМаг: 0\nЭльф: 8', 'before': {'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'after': {'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'row': 7}], 'answers': {'total_price': [["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['щит', 'щит', 'зелье'])", '9'], ["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['щит', 'зелье'])", '5'], ["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['щит', 'щит'])", '8'], ["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['меч', 'зелье'])", '7'], ["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['меч', 'щит'])", '10']]}, 'uses': {'buy': ['total_price']}, 'top_down': {'add_gold': ['gold', 'hero', 'coins'], 'total_price': ['prices', 'items'], 'buy': ['prices', 'gold', 'hero', 'items'], 'show_gold': ['gold']}, 'percents': [], 'numbers': []}], 'starter': '# Самостоятельная СР2-9. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Каркас: под строкой «Твои функции» напиши четыре def с листа, под\n#    каждой - pass. F5 в check.py: программа должна дойти до конца.\n# 3. Пиши функции по порядку вместо pass. Написал функцию - F5: ✓ -\n#    дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 4. 3 минуты функция не выходит - переходи к следующей.\n# 5. Таймер зазвенел - финиш: F5 в check.py и сделай то, что он скажет.\n#    Потом отправь sr2_9.py и check_журнал.txt.\n\n# %% Задача 1 «Лавка героев»\n# ---------------- Твои функции - здесь ----------------\n\n\n\n# ---------------- программа: здесь ничего не меняй ----------------\nprices = {"меч": 6, "щит": 4, "лук": 2, "зелье": 1}   # вещь -> цена\ngold = {"Рыцарь": 14, "Маг": 4}                       # герой -> его золото\nqueue = [("Рыцарь", ["щит", "зелье"]),                # герой, его вещи\n         ("Маг", ["щит", "щит"]),\n         ("Гном", ["зелье"]),\n         ("Маг", ["меч", "зелье"]),\n         ("Рыцарь", ["меч", "щит"])]\n\nadd_gold(gold, "Маг", 3)\nadd_gold(gold, "Эльф", 8)\nprint(gold)\n\nprint("Два щита и зелье:",\n      total_price(prices, ["щит", "щит", "зелье"]))\n\nfor hero, items in queue:\n    print(hero, "-", buy(prices, gold, hero, items))\n\nshow_gold(gold)\n'},
+    'sr3_1': {'tasks': [{'part': 0, 'n': 1, 'title': 'Опоздание рейса', 'funcs': ['delay_payment'], 'runs': [], 'named': ['delay_payment'], 'keep_spec': True, 'bugs': 0, 'tested': ['delay_payment'], 'testnames': ['test_delay_payment'], 'negative': ['delay_payment'], 'start': {'delay_payment': 'def delay_payment(minutes: int) -> int:\n    """\n    Считает, сколько евро авиакомпания платит за опоздание рейса.\n\n    Сигнатура: delay_payment: int -> int\n    Параметр minutes: на сколько минут опоздал рейс\n    Результат: 0, если minutes от 0 до 179;\n        250, если minutes не меньше 180;\n        None, если minutes меньше 0 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    pass'}, 'half': {'kind': 'code', 'func': 'delay_payment', 'test': 'test_delay_payment', 'tests': ['def test_delay_payment():\n    check_equal(delay_payment(0), 0, "рейс вовремя")\n    check_equal(delay_payment(179), 0, "граница 179")\n    check_equal(delay_payment(180), 250, "граница 180")\n    check_equal(delay_payment(-1), None, "граница -1")\n    check_equal(delay_payment("180"), None, "строка")\n    check_equal(delay_payment(90.5), None, "дробное")']}}, {'part': 0, 'n': 2, 'title': 'Вес чемодана', 'funcs': ['bag_fee'], 'runs': [], 'named': ['bag_fee'], 'given': {'bag_fee': 'def bag_fee(weight: int) -> int:\n    """\n    Считает доплату за чемодан в евро.\n\n    Сигнатура: bag_fee: int -> int\n    Параметр weight: вес чемодана в килограммах\n    Результат: 0, если weight от 1 до 23;\n        60, если weight от 24 до 32;\n        None, если weight меньше 1, больше 32 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    if type(weight) != int or weight < 1 or weight > 32:\n        return None\n    if weight < 23:\n        return 0\n    return 60'}, 'keep_spec': True, 'bugs': 1, 'tested': ['bag_fee'], 'testnames': ['test_bag_fee'], 'negative': ['bag_fee'], 'note': True, 'half': {'kind': 'tests', 'func': 'bag_fee', 'test': 'test_bag_fee'}}, {'part': 0, 'n': 3, 'title': 'Класс в самолёте', 'funcs': ['travel_class'], 'runs': [{'in': [], 'out': '0 None\n1 бизнес\n5 бизнес\n6 эконом\n30 эконом\n31 None'}], 'named': ['travel_class'], 'given': {'travel_class': 'def travel_class(row: int) -> str:\n    """\n    Определяет класс пассажира по номеру ряда.\n\n    Сигнатура: travel_class: int -> str\n    Параметр row: номер ряда в самолёте\n    Результат: ...\n    Предусловие: ...\n    Побочные эффекты: ...\n    """\n    if row < 1 or row > 30:\n        return None\n    if row <= 5:\n        return "бизнес"\n    return "эконом"'}, 'half': {'kind': 'spec', 'func': 'travel_class', 'test': None}}], 'starter': '# Самостоятельная СР3-1. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - переходи к следующей задаче.\n#    Файл всегда должен запускаться.\n# 4. Таймер зазвенел - финиш: F5 в check.py и сделай то, что под «ФИНИШ».\n#    Потом отправь sr3_1.py и check_журнал.txt.\n\n# %% Задача 1 «Опоздание рейса»\ndef delay_payment(minutes: int) -> int:\n    """\n    Считает, сколько евро авиакомпания платит за опоздание рейса.\n\n    Сигнатура: delay_payment: int -> int\n    Параметр minutes: на сколько минут опоздал рейс\n    Результат: 0, если minutes от 0 до 179;\n        250, если minutes не меньше 180;\n        None, если minutes меньше 0 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    pass\n\n\ndef check_equal(actual, expected, name):\n    if actual == expected:\n        print("Тест пройден:", name)\n    else:\n        print(f"ОШИБКА в {name}: ожидалось {expected}, "\n              f"получено {actual}")\n\n\ndef test_delay_payment():\n    check_equal(delay_payment(0), 0, "рейс вовремя")\n    check_equal(delay_payment(179), 0, "граница 179")\n    check_equal(delay_payment(180), 250, "граница 180")\n    check_equal(delay_payment(-1), None, "граница -1")\n    check_equal(delay_payment("180"), None, "строка")\n    check_equal(delay_payment(90.5), None, "дробное")\n\n\ntest_delay_payment()\n\n# %% Задача 2 «Вес чемодана»\ndef bag_fee(weight: int) -> int:\n    """\n    Считает доплату за чемодан в евро.\n\n    Сигнатура: bag_fee: int -> int\n    Параметр weight: вес чемодана в килограммах\n    Результат: 0, если weight от 1 до 23;\n        60, если weight от 24 до 32;\n        None, если weight меньше 1, больше 32 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    if type(weight) != int or weight < 1 or weight > 32:\n        return None\n    if weight < 23:\n        return 0\n    return 60\n\n\ndef check_equal(actual, expected, name):\n    if actual == expected:\n        print("Тест пройден:", name)\n    else:\n        print(f"ОШИБКА в {name}: ожидалось {expected}, "\n              f"получено {actual}")\n\n\ndef test_bag_fee():\n    pass\n\n\ntest_bag_fee()\n# Ошибка коллеги: при весе ... функция вернула ..., а должна ...\n\n# %% Задача 3 «Класс в самолёте»\ndef travel_class(row: int) -> str:\n    """\n    Определяет класс пассажира по номеру ряда.\n\n    Сигнатура: travel_class: int -> str\n    Параметр row: номер ряда в самолёте\n    Результат: ...\n    Предусловие: ...\n    Побочные эффекты: ...\n    """\n    if row < 1 or row > 30:\n        return None\n    if row <= 5:\n        return "бизнес"\n    return "эконом"\n\n\nfor number in (0, 1, 5, 6, 30, 31):\n    print(number, travel_class(number))\n'},
 }
 
 
@@ -24665,6 +25653,8 @@ def check_file(path, selected=None):
         for u, ctx in contexts:
             if not u.compiled or has_level1(u) or ctx["missing"] or any(not m.compiled for m in ctx["mods"].values()):
                 continue
+            if profile is not None and u.cell and safely(half_start, u):
+                continue                        # СР3: эту задачу он ещё не начал - сказан первый шаг
             if profile is not None and u.cell and safely(check_by_functions, u, sandbox, profile):
                 continue
             if profile is not None and u.cell:
@@ -24686,6 +25676,7 @@ def check_file(path, selected=None):
             safely(check_start_data, ctx, sandbox)
             if profile is not None and u.cell:
                 safely(check_sheet_note, u, profile)
+                safely(half_look, u, sandbox)
         if profile is not None:
             safely(check_protocol, sandbox, profile)
     finally:
@@ -24958,7 +25949,7 @@ def cell_states(selected):
         if (selected is not None and title != selected) or title in ORAL_CELLS or title not in CODE_CELLS:
             continue
         own = [f for f in found if f["file"] == prog and f["line"] and first <= f["line"] <= last]
-        sign = "✗" if any(f["sign"] == "✗" for f in own) else "!" if own else "✓"
+        sign = "✗" if any(f["sign"] == "✗" for f in own) else "!" if own else "-" if title in HALF_NEXT else "✓"
         states.append((keys.get(title, "?"), title, sign))
     return states
 
@@ -25184,7 +26175,18 @@ def print_finish(clock, found, selected):
     step = 1
     breakers = file_breakers(found, clock)
     for key, etype, line in breakers:
+        ready = half_ready_fix(found, clock, key)
+        if ready is not None:           # СР3: одна готовая правка быстрее, чем стирать функцию
+            print_ready_fix(ready, key, line, etype, step)
+            step += 1
+            continue
         head = broken_def(line)
+        if head is not None and half_undo(head):        # СР3: спецификация остаётся, под ней - одна строка pass
+            say_step(step, f"Задача {key}: функция {head[0]} ломает весь файл (строка {line}, {etype}). Не чини: сотри весь код под её "
+                           "спецификацией, оставь одну строку, и Ctrl+S:")
+            code_lines(["    pass"], "     ")
+            step += 1
+            continue
         if head is not None:            # СР2-5: стирать всю задачу он не стал - просим вернуть только одну функцию
             own = starter_def(head[0])
             if own and any(t.strip() not in ("pass", "") for t in own[1:]):
@@ -25203,7 +26205,13 @@ def print_finish(clock, found, selected):
         if code:
             code_lines(code, "     ")
         step += 1
-    if selected is None and not breakers:
+    more = half_extra(found, clock) if selected is None and not breakers else None
+    if more is not None:                # финиш уже есть, а до конца ещё успеть одну готовую правку
+        left = DRILL_END - clock["sec"]
+        say(f"Файл запускается целиком, все задачи проверены - финиш есть. До {DRILL_END // 60}:00 ещё {clock_text(left)}: успеешь одну правку, "
+            f"она ниже. Потом Ctrl+S, F5 здесь и просто Enter. Стало хуже - отмени её: Ctrl+Z (на Mac - Cmd+Z).", " ", "ok")
+        print_main(more, 1, "ЕЩЁ УСПЕЕШЬ — одна правка")
+    elif selected is None and not breakers:
         say_step(step, "Файл запускается целиком, все задачи проверены - больше ничего не меняй.", "ok")
         say_step(step + 1, f"Отправь {file} и {JOURNAL_FILE}.")
     else:
@@ -25235,8 +26243,8 @@ def drill_start(path, key=None):
         return
     say(f"Таймер - на {DRILL_STOP // 60} минут. Решай задачи по порядку. Сделал задачу - снова F5 здесь и номер "
         "задачи.", " ")
-    say(f"Застрял на одной задаче на 3 минуты - иди дальше (если файл из-за неё не запускается, замени тело этой "
-        f"функции на pass). С {DRILL_STOP // 60}-й минуты "
+    back = "верни в неё то, что стояло в заготовке" if half_sheet(PROFILES.get(key)) else "замени тело этой функции на pass"
+    say(f"Застрял на одной задаче на 3 минуты - иди дальше (если файл из-за неё не запускается, {back}). С {DRILL_STOP // 60}-й минуты "
         "check.py вместо «ГЛАВНОЕ» покажет «ФИНИШ» - сделай то, что там написано.", " ")
     say(f"Время каждой проверки check.py пишет в {JOURNAL_FILE} рядом с твоим файлом - отправь его вместе с файлом.",
         " ", "dim")
@@ -25249,7 +26257,7 @@ def run_checks(ask=False):
     for store in (FOUND, PASSED, NOTES, BROKEN, TOP_NOTES):
         store.clear()
     for store in (SOURCES, CELLS, ORDER, MODULES, OTHER_CELLS, CRASH_AT, CELL_CRASH, CELL_FACTS, ORAL_CELLS, EXPLAINED,
-                  CLASS_SPOTS, FUNC_SIGNS, FUNC_OF_LINE, HEADS):
+                  CLASS_SPOTS, FUNC_SIGNS, FUNC_OF_LINE, HEADS, HALF_NEXT):
         store.clear()
     here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
     path = FILE
