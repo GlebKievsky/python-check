@@ -28,7 +28,7 @@ JOURNAL = None   # журнал времени (check_журнал.txt): None - 
 import ast, builtins, contextlib, copy, difflib, importlib, importlib.machinery, importlib.util, io, json, keyword, os
 import re, shutil, subprocess, sys, tempfile, textwrap, time, tokenize, traceback, types
 
-VERSION = "30.12.2026-1"
+VERSION = "31.12.2026-3"
 SELF_NAMES = {"check.py", "check_pl3.py", "check_pl4.py"}
 TEMPLATE_FILES = {"veranstaltungsverwaltung.py", "studierendenverwaltung.py", "hausverwaltung.py", "mastermind.py",
                   "bruchrechner.py", "events_lib.py", "students_lib.py", "rent_lib.py"}
@@ -654,7 +654,11 @@ def print_overview(found, selected):
             e = sum(1 for f in own if f["sign"] == "✗")
             w = len(own) - e
             name = cell_name(title)
-            if e or w:
+            parts = HALF_STATE.get(title) or []
+            if parts and any(s != "-" for _, s in parts):       # СР3-2: две части в задаче, у каждой свой знак
+                sign, style = "✗" if e else "!" if w and title not in HALF_NEXT else "½" if title in HALF_NEXT else "✓", "err" if e else "warn" if w else "good"
+                tail = ", ".join(PART_WORDS[p][1] if s == "-" else f"{PART_WORDS[p][0]} {s}" for p, s in parts) + (f" · {counts(e, w)}" if e or w else "")
+            elif e or w:
                 sign, tail, style = ("✗" if e else "!"), counts(e, w), ("err" if e else "warn")
             elif title in ORAL_CELLS:
                 sign, tail, style = "·", "устный блиц - не проверяю", "dim"
@@ -670,6 +674,7 @@ def print_overview(found, selected):
             else:
                 print(f"  {mark(sign) if sign != '·' else paint(sign, 'dim')} {name}")
                 say(tail, "      ", style)
+        left_rows()
         rest = [p for p in PASSED if not p.startswith(("файл читается", "«", "Задача", "ячейка"))
                 and not any(p.startswith(quoted(t)) for _, _, t in cells)]
     else:
@@ -778,6 +783,8 @@ def show_results(selected=None, clock=None):
         print_rest(found, 0)
     elif len(found) > 1:
         print_rest(found[1:], errors)
+    if CONSOLE and not finish:  # упало в консоли из-за ввода: отдельный блок, на «Итог» не влияет
+        print_crash()
     if finish:
         pass
     elif then:                  # ошибок сейчас нет, но задача не готова: что писать дальше
@@ -794,13 +801,17 @@ def show_results(selected=None, clock=None):
         print()
         for text in half_done_words(selected):
             say(text, " ", "ok")
+    elif LEFT and not found:
+        print_left()
+    elif CONSOLE:
+        pass
     else:
         print()
         bar("━", "ok")
         print(paint(" ВСЁ ЧИСТО", "ok"))
         bar("━", "ok")
         print()
-        say("Замечаний нет. Теперь F5 своего файла: проверь каждый пункт и вывод рядом с примером.", " ")
+        say(clean_words(selected), " ")
     if BROKEN:
         print()
         say(f"(Часть проверок не сработала на этом файле ({len(BROKEN)}) - это ошибка самой проверки, не твоя. "
@@ -815,9 +826,12 @@ def show_results(selected=None, clock=None):
     if FUNC_SIGNS:
         total = paint(functions_total(), "ok" if set(FUNC_SIGNS.values()) == {"✓"} else "dim") + ", " + total
     if HALF_NEXT and selected is not None and not errors and not warnings:
-        total = paint("ещё не начата", "dim")                   # проверена одна ячейка, а в ней пока только заготовка
+        total = paint("половина готова" if any(s != "-" for _, s in HALF_STATE.get(selected) or []) else "ещё не начата", "dim")   # проверена одна ячейка
     elif HALF_NEXT:
-        total += paint(f", не начато: {len(HALF_NEXT)}", "dim")
+        half = any(s != "-" for t in HALF_NEXT for _, s in HALF_STATE.get(t) or [])
+        total += paint(f", {'не закончено' if half else 'не начато'}: {len(HALF_NEXT)}", "dim")
+    if LEFT:
+        total += paint(left_total(PROFILE[0]), "warn" if any(not x["home"] for x in LEFT) else "dim")
     print(paint("Итог:", "bold") + " " + total + (f" (ячейка {cell_name(selected)})" if selected is not None else ""))
 
 
@@ -1709,6 +1723,11 @@ def syntax_finding(file, source, exc):
         title = "закрыта не та скобка"
         if len(m) == 2:
             fix.append(f"Открыта {m[1]}, а закрыта {m[0]}: закрывай той же скобкой, какой открыл.")
+            k, shut = (exc.offset or 0) - 1, {"(": ")", "[": "]", "{": "}"}.get(m[1], "")
+            ways = [code[:k] + shut + code[k:], code[:k] + shut + code[k + 1:]] if exc.lineno == n and 0 <= k < len(code) and code[k] == m[0] else []
+            made = next((x for x in ways if cures_line(source, n, x)), None)       # [1, 2, 3) - не хватает ] перед )
+            if made:
+                replace_line(made)
     elif "f-string" in low:
         fixed = fix_fstring_line(line)
         if fixed != line:
@@ -2412,6 +2431,13 @@ def name_fix(unit, ctx, fn, node, others):
             return ([f"В строке {arg.lineno} параметр назван {unused[0]}, а внутри функции ты пишешь {name} "
                      f"({unused[0]} внутри не используется ни разу - похоже, это одно и то же). Поменяй одно слово "
                      f"в строке {arg.lineno}:"], def_line.strip(), new_line.strip())
+    # 2а) единственный параметр ни разу не взят, а вместо него чужое имя: def hint_count(age), а внутри minutes
+    if len(params) == 1 and params[0] not in names_loaded(fn) and params[0] not in ("self", "cls") and undefined_in(unit, fn) in ([name], {name}) and \
+            all(isinstance(u, (ast.Compare, ast.BinOp)) or isinstance(u, ast.Call) and call_name(u) in ("type", "len", "isinstance", "int", "float", "str", "abs", "round")
+                for u in [unit.parent.get(n) for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == name]):       # не pickle.load(f) без with open(...) as f
+        rows = sorted({n.lineno for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == name})
+        return ([f"Параметр этой функции называется {params[0]}, а {name} в ней нет. Замени {name} на {params[0]}" + (f" (строки {', '.join(map(str, rows))}):" if len(rows) > 1 else ":")],
+                line_text.strip(), re.sub(r"(?<![\w.'\"])" + re.escape(name) + r"\b", params[0], line_text).strip())
     # 3) x in name - то, среди чего проверяют, пришло другим параметром
     if in_check:
         if source:
@@ -7614,7 +7640,8 @@ def spec_of_function(unit, fn):
             add(6, "!", unit.file, doc_node.lineno, f"{fn.name} иногда возвращает None (строка {where_none}), а в "
                 f"«{L['result']}» об этом ни слова", 
                 [f"Допиши в «{L['result']}», когда будет None:", f"    None, если {none_when(fn)}"] if none_when(fn) else
-                [f"Допиши в «{L['result']}», когда будет None, например: «...; None, если список пустой»."],
+                [f"Посмотри, при каком условии код доходит до строки {where_none}, и допиши в «{L['result']}»:", "    None, если ..."] if explicit_none(fn) else
+                [f"None выходит, когда ни один return не сработал. Если так не задумано, допиши return и для этого случая. Если задумано, допиши в «{L['result']}»:", "    None, если ..."],
                 "На PL4 это проверяют: спецификация должна описывать и неправильные данные.", kind="specnone",
                 key=f"specnone:{fn.name}")
         stale_precondition(unit, fn, spec, L["pre"], doc_node)
@@ -7739,8 +7766,11 @@ def check_test_structure(unit):
             else:
                 body = [f"        check_equal({name}({args}), ..., \"{label}\")"
                         for label in ("обычный случай", "граница", "неправильные данные")]
+            void = void_rows(unit, fn)
+            if void:                            # функция ничего не возвращает: сверяют то, что она изменила
+                body = ["        " + x for x in void]
             add(6, "!", unit.file, fn.lineno, f"для функции {name} нет теста",
-                ["Допиши тест-функцию и вызови её (или добавь в run_all_tests):", f"    def test_{name}():"] + body,
+                [(void_words(unit, fn) + ". " if void else "") + "Допиши тест-функцию и вызови её (или добавь в run_all_tests):", f"    def test_{name}():"] + body,
                 "На PL4 тесты на каждую функцию - часть задания.", kind="untested", key=f"untested:{name}",
                 span=text_span(unit.file, fn.lineno, name))
     runner = unit.funcs.get("run_all_tests")
@@ -13347,23 +13377,279 @@ def answers_nothing(unit):
     pad = " " * end.col_offset
     class_add(unit, end.end_lineno, f"в этой ветке except {fn.name} ничего не возвращает", ["Программа ждёт от функции объект, а получит None. Допиши под этой строкой:",
                                                                                             f"    {pad}return {other or '...'}"], key=f"silent:{lost.lineno}", node=end)
+# ============================================================== программа упала в консоли из-за ввода (РНО3: «яблоко» вместо «молоко; 2»)
+CONSOLE = []                    # что сказать о последнем падении в консоли: {"head", "rows", "style", "tb"}. На ✓, ✗ и «Итог» не влияет
+
+
+def same_file(a, b):
+    try:
+        return os.path.basename(a) == os.path.basename(b) and (os.path.abspath(a) == os.path.abspath(b) or os.path.samefile(a, b))
+    except OSError:
+        return False
+
+
+def console_frames(path):
+    """Последнее падение этого файла в консоли: ([(строка, функция, имена)], ошибка, само падение) или None. Spyder запускает check.py в той же консоли, где
+    упал файл, а Python хранит последнюю ошибку в sys.last_traceback. О каждом падении говорим один раз."""
+    tb, value = getattr(sys, "last_traceback", None), getattr(sys, "last_value", None)
+    if tb is None or not isinstance(value, Exception) or tb is getattr(sys, "_check_told", None):
+        return None
+    frames, step = [], tb
+    while step is not None:
+        if same_file(step.tb_frame.f_code.co_filename, path):
+            frames.append((step.tb_lineno, step.tb_frame.f_code.co_name, dict(step.tb_frame.f_locals)))
+        step = step.tb_next
+    return (frames, value, tb) if frames else None
+
+
+# ------------------------------------------------ чем строка отличается от примера листа
+def part_sign(sample):
+    """Чем в примере листа разделены части строки: «;», «:» или пробел. Одно слово или одно число - None."""
+    return next((s for s in ";:" if s in sample), " " if re.search(r"\S\s+\S", sample) else None)
+
+
+def line_parts(text, sign):
+    return [x for x in text.split() if x] if sign == " " else [x.strip() for x in text.split(sign)] if sign else [text.strip()]
+
+
+def wrong_ways(sample):
+    """Как такую строку вводят неправильно: {вид: строка}. make_profiles.py пробует их на эталоне: падает ли на такой строке и он."""
+    sign = part_sign(sample)
+    parts, glue = line_parts(sample, sign), " " if sign == " " else (sign or "") + (" " if f"{sign} " in sample else "")
+    out = {"part": parts[0], "more": glue.join(parts + [parts[-1]])} if sign else {}
+    numbers = [k for k, x in enumerate(parts) if re.fullmatch(r"-?\d+(?:[.,]\d+)?", x)]
+    if numbers:
+        out["word"] = glue.join("abc" if k == numbers[-1] else x for k, x in enumerate(parts))
+    return out
+
+
+def bad_piece(value):
+    """Кусок текста, который не вышло перевести в число: int(' два') -> ("два", "не целое число"); просто Enter -> ("", ...)."""
+    m = re.match(r"(invalid literal for int\(\)|could not convert string to float)[^:]*:\s*'(.*)'$", str(value))
+    return (m.group(2).strip(), "не целое число" if m.group(1).startswith("invalid") else "не число") if m else None
+
+
+def input_reason(typed, sample, value):
+    """Чем введённая строка не похожа на пример: (вид, словами) или None - по виду она такая же."""
+    piece, sign = bad_piece(value), part_sign(sample)
+    if piece:
+        return "word", f"это {piece[1]}" if piece[0] == typed.strip() else f"«{piece[0]}» - {piece[1]}" if piece[0] else f"одна часть пустая, а там нужно {piece[1][3:]}"
+    have, need = len(line_parts(typed, sign)), len(line_parts(sample, sign))
+    if sign and have < need and (isinstance(value, IndexError) or "not enough values" in str(value)):
+        if have == 1 and sign != " ":
+            return "part", "в этой строке нет знака ;" if sign == ";" else "в этой строке нет двоеточия"
+        word = plural(have, "часть", "части", "частей") if sign != " " else plural(have, "число", "числа", "чисел") if re.search(r"\d", sample) else plural(have, "слово", "слова", "слов")
+        return "part", f"здесь {have} {word}, а нужно {need}"
+    if sign and have > need and "too many values" in str(value):
+        return "more", f"здесь {have} {plural(have, 'часть', 'части', 'частей')}, а нужно {need}"
+    return None
+
+
+READ_ERROR = (("list index out of range", "list index out of range значит, что нужной части в списке нет"),
+              ("not enough values", "not enough values to unpack значит, что частей меньше, чем имён слева от ="),
+              ("too many values", "too many values to unpack значит, что частей больше, чем имён слева от ="),
+              ("invalid literal for int", "invalid literal for int() значит, что такой текст в целое число не перевести"),
+              ("could not convert string to float", "could not convert string to float значит, что такой текст в число не перевести"))
+
+
+# ------------------------------------------------ что он ввёл и падает ли на этом код сейчас
+def asked_names(unit):
+    """Переменные, в которые программа кладёт ввод: {имя: чем строку разрезали сразу}. line = input(...).strip() -> None; guess = input(...).split() -> " "."""
+    out = {}
+    for a in ast.walk(unit.tree):
+        if not isinstance(a, ast.Assign) or not any(is_input_call(c) for c in ast.walk(a.value)):
+            continue
+        cut = next((c for c in ast.walk(a.value) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "split"), None)
+        sign = None if cut is None else cut.args[0].value if cut.args and isinstance(cut.args[0], ast.Constant) and isinstance(cut.args[0].value, str) else " "
+        out.update((t.id, sign) for t in a.targets if isinstance(t, ast.Name))
+    return out
+
+
+def typed_texts(unit, frames, value):
+    """Что он ввёл: [(текст, целиком ли)]. Только то, что программа получила из input: переменная с вводом, аргумент f(input(...)) или кусок из самой ошибки."""
+    asked, out = asked_names(unit), []
+
+    def keep(v, sign):
+        if isinstance(v, str) and v.strip() and len(v) < 200 and "\n" not in v:
+            out.append((v.strip(), True))
+        elif isinstance(v, (list, tuple)) and 0 < len(v) < 30 and all(isinstance(x, str) for x in v):
+            out.append(((sign or " ").join(v).strip(), True))
+    for k in reversed(range(len(frames))):
+        line, _, names = frames[k]
+        for name, sign in asked.items():
+            if name in names:
+                keep(names[name], sign)
+        inner = unit.funcs.get(frames[k + 1][1]) if k + 1 < len(frames) else None
+        for c in ast.walk(unit.tree) if inner is not None else ():
+            if isinstance(c, ast.Call) and call_name(c) == inner.name and c.lineno <= line <= c.end_lineno:
+                for a, x in zip(params_of(inner), c.args):
+                    if any(is_input_call(n) for n in ast.walk(x)):
+                        keep(frames[k + 1][2].get(a), None)
+    piece = bad_piece(value)
+    if piece:
+        out.append((piece[0], False))
+    seen = {}
+    for text, whole in out:
+        seen.setdefault(text, whole)
+    return list(seen.items())[:12]
+
+
+def run_typed(unit, sandbox, task, run, inputs):
+    """Запуск нынешнего кода ячейки с этим вводом: ошибка (вид, текст, строка, функция, файл) или None."""
+    if keeps_file(task):
+        sandbox.clean()
+    if run.get("seed") is not None:
+        importlib.import_module("random").seed(run["seed"])
+    r = run_code(compile(without_test_calls(unit), unit.path, "exec"), {"__name__": "__main__", "__file__": unit.path}, sandbox, inputs=list(inputs), files={unit.path},
+                 limit=60000, trace_file=unit.path, calls=[])
+    return r["error"]
+
+
+def repeat_crash(unit, sandbox, task, run, frames, value):
+    """Нашёлся ли ввод, на котором код и сейчас падает так же, как в консоли: (текст, целиком ли, строка из примера, ошибка) или None. Код с тех пор могли исправить -
+    тогда говорить не о чем."""
+    where, started, places = frames[-1][1], time.time(), []
+    for i, x in enumerate(run["in"]):
+        if x.strip() and (part_sign(x), bool(re.search(r"\d", x))) not in [p[1] for p in places]:
+            places.append((i, (part_sign(x), bool(re.search(r"\d", x)))))           # одинаковые вопросы подряд пробовать незачем
+    for text, whole in typed_texts(unit, frames, value):
+        for i, _ in places[:5]:
+            if time.time() - started > 3:
+                return None
+            error = run_typed(unit, sandbox, task, run, run["in"][:i] + [text])
+            if error and error[0] == type(value).__name__ and error[3] == where and text.strip() != run["in"][i].strip():
+                return text.strip(), whole, run["in"][i], error
+    return None
+
+
+FORMAT_SAID = re.compile(r"через|знак|точк|двоеточ|пробел|запят|числ|цифр|формат|вид[аеу]?\b|част|[;:]")
+
+
+def console_crash(path, units, sandbox, profile):
+    """Код верный, а в консоли упал: ввели не то, что ждёт программа. Или наоборот: такой ввод программа по листу должна выдержать."""
+    CONSOLE.clear()
+    seen = console_frames(path) if lab_sheet(profile) else None
+    if seen is None:
+        return
+    frames, value, tb = seen
+    home = cell_of(PROGRAM_NAME[0], frames[0][0])
+    for unit in sorted(units, key=lambda u: u.cell != home):
+        task = task_for(unit, profile) if unit.cell else None
+        run = next((r for r in (task or {}).get("runs") or [] if r["in"]), None)
+        if run is None or not unit.compiled or in_cell_errors(unit, SPEC_KINDS | {"note", "journal", "cover", "notests", "untested", "voidtest"}) or \
+                not any(is_input_call(c) for c in ast.walk(unit.tree)) or run_typed(unit, sandbox, task, run, run["in"]):
+            continue                            # в самой ячейке есть ошибка - о ней уже сказано
+        hit = repeat_crash(unit, sandbox, task, run, frames, value)
+        if hit:
+            CONSOLE.append(crash_words(unit, task, *hit, value) | {"tb": tb})
+            return
+
+
+def crash_words(unit, task, typed, whole, sample, error, value):
+    """Слова для блока: что ввёл, что не так, что делать."""
+    etype, _, line, where = error[:4]
+    fn, reason = unit.funcs.get(where), input_reason(typed, sample, value)
+    spec = parse_spec(ast.get_docstring(fn) or "") if fn is not None else {}
+    who = f"{where} (строка {line})" if fn is not None else f"программа в строке {line}"
+    kind, words = reason or ("", "")
+    whole = whole or not part_sign(sample)      # спрашивали одно число: кусок из ошибки - это и есть весь ввод
+    start = f"Ты просто нажал Enter, а программа ждёт {'целое число' if etype == 'ValueError' and 'int()' in str(value) else 'число'}." if not typed else \
+        (f"Ты ввёл «{typed}»" + (f": {words}." if words else ".")) if whole else f"В том, что ты ввёл, есть «{typed}» - это {bad_piece(value)[1]}."
+    promised = fn is not None and none_promised(unit.file, fn)
+    if reason is None or promised or (task.get("input") or {}).get(kind) is False:
+        why = "По виду это такая же строка, как в примере листа, поэтому причину ищи в коде." if reason is None else \
+            f"Спецификация {where} обещает для неправильной строки None. Значит, в коде не хватает проверки: сначала проверь строку, потом разбирай." if promised else \
+            "По листу программа отвечает и на неправильный ввод. Значит, в коде не хватает проверки: сначала проверь строку, потом разбирай."
+        return {"head": "НА ТВОЁМ ВВОДЕ ПРОГРАММА УПАЛА", "style": "warn", "rows": [start, f"Упала {who}: {etype}." if fn is not None else f"Программа упала в строке {line}: {etype}.", why]}
+    pre = (spec.get("pre") or "").strip().rstrip(".")
+    if fn is None:
+        rows = [f"Поэтому {'она' if not typed else 'программа'} упала в строке {line}."]
+    elif pre and FORMAT_SAID.search(pre):
+        rows = [f"Поэтому упала {who}. Это её предусловие: «{pre}». Такую строку она и не обещала разобрать."]
+    else:
+        rows = [f"Поэтому упала {who}. В её предусловии об этом {'ничего нет' if pre else 'не сказано'}: допиши, какую строку она ждёт."] if spec.get("desc") or pre else [f"Поэтому упала {who}."]
+    read = next((text for key, text in READ_ERROR if key in str(value)), None)
+    return {"head": "УПАЛО ИЗ-ЗА ВВОДА, А НЕ ИЗ-ЗА КОДА", "style": "ok",
+            "rows": [start, *rows, f"Запусти ещё раз и введи, как в примере: {sample}"], "read": f"Как прочитать ошибку в консоли: {read}." if read else ""}
+
+
+def print_crash():
+    """Блок о падении в консоли: отдельно от «ГЛАВНОЕ» и «Итог»."""
+    block = CONSOLE[0]
+    print()
+    bar("━", block["style"])
+    print(paint(" " + block["head"], block["style"]))
+    bar("━", block["style"])
+    print()
+    for row in block["rows"]:
+        say(row, " ")
+    if block.get("read"):
+        say(block["read"], " ", "dim")
+    sys._check_told = block["tb"]
+
+
+# ------------------------------------------------ что вводить: строка из примера листа под «ВСЁ ЧИСТО»
+def enter_list(rows):
+    """«молоко; 2», «масло; 1», «молоко; 5», потом просто Enter."""
+    head = rows[:rows.index("")] if "" in rows else rows
+    text = ", ".join(f"«{x}»" for x in head[:3])
+    return text + (" и дальше по листу" if len(head) > 3 else ", потом просто Enter" if head is not rows and len(rows) == len(head) + 1 else " и дальше по листу" if head is not rows else "")
+
+
+def clean_words(selected):
+    """Что делать, когда замечаний нет: запустить и ввести то же, что в примере."""
+    usual = "Замечаний нет. Теперь F5 своего файла: проверь каждый пункт и вывод рядом с примером."
+    profile = PROFILE[0]
+    if not lab_sheet(profile):
+        return usual
+    asks = []                                   # (задача, ввод первого примера)
+    for u in EVERY:
+        task = task_for(u, profile) if u.tree is not None and u.cell and selected in (None, u.cell) else None
+        run = next((r for r in (task or {}).get("runs") or [] if r["in"]), None)
+        if run and any(is_input_call(c) for c in ast.walk(u.tree)):
+            asks.append((task, run["in"]))
+    if selected is not None and asks:
+        return f"Замечаний нет. Теперь запусти эту ячейку и введи, как в примере: {enter_list(asks[0][1])}. Сравни вывод с листом."
+    strict = [(task, next((x for x in rows if part_sign(x)), None)) for task, rows in asks if any((task.get("input") or {}).values())]
+    strict = [("дома " if task["part"] == 2 else "") + f"{task_words({'name': task['cell']})} - «{x}»" for task, x in strict if x][:3]
+    return usual + (f" Строки вводи в том же виде, что на листе: {'; '.join(strict)}." if strict else "")
 # ============================================================== договор: «Результат» и код, строка вместо кортежа, чья ошибка - теста или функции (РНО3, PL4)
 NUM = r"-?\d+(?:[.,]\d+)?"
 ANSWER = rf"(?:{NUM}(?![\w.])|\"[^\"\n]*\"|'[^'\n]*'|«[^»\n]*»|None\b|True\b|False\b)"
 ELSE_WORDS = r"(?:иначе|остальн\w+|других случа\w+|другом случае|противном случае)"
 LESS, MORE = r"(?:меньше|менее|ниже|младше|раньше)", r"(?:больше|более|выше|старше|свыше|позже)"
+OR_EQUAL = r"(?:\s*/\s*|\s+(?:или|либо|и)\s+)(?:рав\w+|=)\s*"             # «больше или равно», «больше/равно»
 COMPARE_WORDS = (                           # порядок важен: «не меньше 10 и меньше 20» разбирается слева направо по видам
-    (rf"({NUM})\s*(<=|<|≤)\s*[A-Za-z_]\w*\s*(<=|<|≤)\s*({NUM})", "chain"),
+    (rf"({NUM})\s*(<=|<|≤)\s*[A-Za-z_]\w*(?:\(\w+\))?\s*(<=|<|≤)\s*({NUM})", "chain"),
+    (rf"\bс\s+({NUM})\s+по\s+({NUM})", "range"), (r"(?<![\w.,-])(\d+)\s*[-–—]\s*(\d+)(?![\w.,-]*\d)", "range"),
     (rf"(>=|<=|≥|≤|==|>|<|=)\s*({NUM})", "sign"),
     (rf"не\s+{LESS}\s+(?:чем\s+)?({NUM})", ">="), (rf"не\s+{MORE}\s+(?:чем\s+)?({NUM})", "<="),
-    (rf"{LESS}\s+(?:или|либо)\s+рав\w+\s+({NUM})", "<="), (rf"{MORE}\s+(?:или|либо)\s+рав\w+\s+({NUM})", ">="),
+    (rf"{LESS}{OR_EQUAL}({NUM})", "<="), (rf"{MORE}{OR_EQUAL}({NUM})", ">="),
     (rf"{LESS}\s+(?:чем\s+)?({NUM})", "<"), (rf"{MORE}\s+(?:чем\s+)?({NUM})", ">"),
-    (rf"\b(?:от|с|начиная\s+с)\s+({NUM})", ">="), (rf"\bдо\s+({NUM})", "до"),
-    (rf"({NUM})\s+и\s+{MORE}", ">="), (rf"({NUM})\s+и\s+{LESS}", "<="), (rf"\b(?:рав\w+|ровно)\s+({NUM})", "=="))
+    (rf"\b(?:от|с)\s+({NUM})\s+(?:[^\W\d]+\s+)?(?:и|или)\s+{MORE}", ">="), (rf"\b(?:от|с|начиная\s+с)\s+({NUM})", ">="), (rf"\bдо\s+({NUM})", "до"),
+    (rf"({NUM})\s+(?:[^\W\d]+\s+)?(?:и|или)\s+{MORE}", ">="), (rf"({NUM})\s+(?:[^\W\d]+\s+)?(?:и|или)\s+{LESS}", "<="), (rf"\b(?:рав\w+|ровно)\s+({NUM})", "=="))
 PLAIN_SIGN = {"≥": ">=", "≤": "<=", "=": "=="}
 WITH_EDGE = r"включительно|границ\w*\s+вход|включая|вместе\s+с\s+границ"
 NO_EDGE = r"не\s+включа|исключая|не\s+включительно|границ\w*\s+не\s+вход"
 OTHER_MEANING = r"\bне\b|\bкроме\b|чётн|четн|делит|кратн|длин|символ|букв|слов|элемент|спис|строк"
+OTHER_SIZE = r"\bне\b|\bкроме\b|чётн|четн|делит|кратн"           # условие о длине списка: «элемент», «список» - обычные слова
+NUMBER_WORDS = {w: n for n, words in enumerate((
+    "ноль нуля нулю нуль", "один одна одно одного одной одному", "два две двух двум", "три трёх трех трём трем", "четыре четырёх четырех четырём четырем",
+    "пять пяти", "шесть шести", "семь семи", "восемь восьми", "девять девяти", "десять десяти", "одиннадцать одиннадцати", "двенадцать двенадцати")) for w in words.split()} | {
+    w: n + 1 for n, words in enumerate(("первый первого первому", "второй второго второму", "третий третьего третьему", "четвёртый четвёртого четвертого четвёртому", "пятый пятого пятому",
+                                        "шестой шестого шестому", "седьмой седьмого", "восьмой восьмого", "девятый девятого", "десятый десятого")) for w in words.split()} | {
+    "двадцатый": 20, "двадцатого": 20, "тридцатый": 30, "тридцатого": 30,
+    "двадцать": 20, "двадцати": 20, "тридцать": 30, "тридцати": 30, "сорок": 40, "сорока": 40, "пятьдесят": 50, "пятидесяти": 50, "сто": 100, "ста": 100}
+NOBODY = r"(?:\bне\s+\w+\s+)?\b(?:никто|никого|ни\s+один|ни\s+одного)\b(?:\s+не\s+\w+)?|\bнет\s+(?:ни\s+одного\s+)?(?:игрок\w*|элемент\w*|людей|имён|имен|номеров|чисел|слов|никого)"
+
+
+def plain_numbers(text, size=False):
+    """«меньше одного (1)» -> «меньше 1», «до пяти» -> «до 5». В обычном тексте числительное - число только рядом со словом сравнения."""
+    near = "" if size else rf"(?<=\b(?:от|до)\s)|(?<=\b(?:чем|или)\s)|(?<=(?:меньше|больше|старше|младше|раньше)\s)|(?<=(?:менее|более|позже|равно|ровно)\s)|(?<=(?:выше|ниже)\s)|(?<=равен\s)|(?<=\bс\s)|(?<=\bпо\s)|(?<=свыше\s)"
+    for w, n in NUMBER_WORDS.items():
+        if w in text.lower():
+            text = re.sub(rf"(?i)({near})\b{w}\b" if near else rf"(?i)()\b{w}\b", str(n), text)
+    return re.sub(r"(?<![\w.,])(\d+)\s*\(\s*\1\s*\)", r"\1", text)
 
 
 def number_of(text):
@@ -13390,10 +13676,24 @@ def spec_rows(file, fn, field):
     return out
 
 
-def clause_condition(text):
-    """«от 10 и меньше 20» -> [[(">=", 10, "от 10"), ("<", 20, "меньше 20")]]: «или» между группами, «и» внутри. None - не понято."""
+def clause_condition(text, size=False):
+    """«от 10 и меньше 20» -> [[(">=", 10, "от 10"), ("<", 20, "меньше 20")]]: «или» между группами, «и» внутри. None - не понято.
+    size - условие о длине списка или текста: «пустой», «1 игрок», «в списке до 4 элементов»."""
     left, found = text, []
-    typed = re.sub(r"не\s+(?:целое\s+)?число|не\s+(?:int|float)\b", lambda m: " " * len(m.group(0)), left)
+    if size:
+        left = re.sub(r"\bне\s*пуст\w*", "не меньше 1", left)
+        left = re.sub(rf"{NOBODY}|\bпуст\w*", "равно 0", left)
+        left = re.sub(r"\bне\s+0(?![\w.])", "не меньше 1", left)
+    left = plain_numbers(left, size)
+    left = re.sub(rf"\bне\s+(?:от|с)\s+({NUM})\s+(?:и\s+)?(?:до|по)\s+({NUM})", r"меньше \1 или больше \2", left)
+    left = re.sub(r"(?:=+|\bрав\w+)?\s*(?<![\w.,-])(\d+(?:\s*,\s*\d+)+(?:\s*,?\s*(?:или|и)\s+\d+)?)(?![\w.]*\d)",        # «1, 2, 3 или 4»
+                  lambda m: " " + " или ".join("равно " + x for x in re.findall(r"\d+", m.group(1))), left)
+    if size:
+        left = re.sub(r"(?:хотя\s+бы|(?:как\s+)?минимум)\s+(?=\d)", "не меньше ", left)
+        left = re.sub(r"(?:максимум|самое\s+большее)\s+(?=\d)", "не больше ", left)
+        left = re.sub(r"(?<![\w.])(\d+)\s*\+(?!\s*\d)", r"не меньше \1", left)
+    text = left
+    typed = re.sub(r"не\s+(?:целое\s+)?число|не\s+(?:int|float)\b" + (r"|не\s+(?:спис\w+|list|текст\w*|строк\w*|str)\b" if size else ""), lambda m: " " * len(m.group(0)), left)
     left = typed
     for rx, op in COMPARE_WORDS:
         while True:
@@ -13404,6 +13704,8 @@ def clause_condition(text):
                 a, s1, s2, b = m.groups()
                 found += [(m.start(), {"<": ">", "<=": ">=", "≤": ">="}[s1], number_of(a), m.group(0)),
                           (m.start() + 1, PLAIN_SIGN.get(s2, s2), number_of(b), m.group(0))]
+            elif op == "range":
+                found += [(m.start(), ">=", number_of(m.group(1)), m.group(0)), (m.start() + 1, "<=", number_of(m.group(2)), m.group(0))]
             elif op == "sign":
                 found.append((m.start(), PLAIN_SIGN.get(m.group(1), m.group(1)), number_of(m.group(2)), m.group(0)))
             else:
@@ -13412,9 +13714,14 @@ def clause_condition(text):
                     sign = "<" if re.search(NO_EDGE, text) else "<=" if re.search(WITH_EDGE, text) or re.search(r"[.,]99?$", m.group(1)) else "до"
                 found.append((m.start(), sign, number_of(m.group(1)), m.group(0)))
             left = left[:m.start()] + " " * (m.end() - m.start()) + left[m.end():]
+    alone = list(re.finditer(r"(?<![\w.,-])\d+(?![\w.,]*\d)", left)) if size else []
+    if len(alone) == 1 and not found:           # «если игрок 1», «если в списке 4 игрока»
+        m = alone[0]
+        found.append((m.start(), "==", int(m.group(0)), m.group(0)))
+        left = left[:m.start()] + " " * (m.end() - m.start()) + left[m.end():]
     rest = re.sub(rf"{NO_EDGE}\w*|{WITH_EDGE}\w*", " ", left)
-    if not found or re.search(r"\d", rest) or re.search(OTHER_MEANING, rest):
-        return None
+    if not found or re.search(r"\d", rest) or re.search(OTHER_SIZE if size else OTHER_MEANING, rest) or re.search(rf"\b(?:до|{LESS}|{MORE})\b", rest):
+        return None                             # осталось слово сравнения без числа («до обеда») - условие понято не всё
     groups, last = [[]], 0
     for at, sign, number, said in sorted(found):
         if groups[-1] and re.search(r"\bили\b|\bлибо\b|\bor\b", left[last:at]):
@@ -13445,23 +13752,75 @@ UNFINISHED_END = re.compile(r"(?:^|\s)(?:если|при|когда|и|или|л
 def next_answer_row(line):
     """Строка «Результата» без лишнего отступа: «"эконом", если row от 6 до 30» прямо под словом «Результат»."""
     text = re.sub(rf"^[а-яё]+(?=\s*,?\s*{HEAD_WORD})", '"слово"', line.strip())
-    return bool(CLAUSE_HEAD.match(text) or IF_FIRST.match(text))
+    return bool(CLAUSE_HEAD.match(text) or IF_FIRST.match(text) or re.match(rf"^(?:[^\W\d_]+\s+){{0,4}}(?:\"[^\"]+\"|'[^']+'|«[^»]+»|None\b)\s*[-—:,(]", text))
 
 
-def plain_words_quoted(text, words):
-    """бизнес, если row от 1 до 5 -> "бизнес", если ...: ответ-слово записан без кавычек."""
-    for v in words:
-        text = re.sub(rf"(?<![\w\"'«]){re.escape(v)}(?=\s*,?\s*(?:[-—:]\s*)?{HEAD_WORD})", lambda m: f'"{v}"', text)
-    return text
+def known_answers(fn):
+    """Ответы функции, как их пишут в «Результате», - образец для поиска: "бизнес", бизнес, None."""
+    words = [v for _, v in constant_returns(fn) if isinstance(v, str) and re.search(r"[^\W\d_]", v)]      # "250" - не слово
+    out = [rf"[\"'«]{re.escape(v)}[\"'»]" for v in words] + [rf"(?<![\w\"'«]){re.escape(v)}(?![\w\"'»])" for v in words]
+    return "|".join(out + [r"(?<!\w)None(?!\w)"]), words
+
+
+STOP_LEAD = rf"\b(?:если|при|когда|if|от|до|с|по|не|чем|или|{ELSE_WORDS}|{LESS}|{MORE}|рав\w+)\b|\d"
+
+
+def answer_first(piece, fn):
+    """«возращает слово "эконом" - ряд от 6» -> «"эконом" - ряд от 6»: слова перед ответом не важны, даже с опиской; ответ без кавычек
+    берём в кавычки. None - часть начинается не с ответа этой функции или после него нет ни слова, когда он."""
+    known, words = known_answers(fn)
+    m = re.match(rf"^((?:[^:;\d\"'«»,]{{1,40}}:\s*)?(?:[^\W\d_]+\s+){{0,4}}?)({known})(\s*,?\s*[-—:(]?\s*)(.*)$", piece)
+    if m is None or re.search(STOP_LEAD, m.group(1)) or not m.group(4) or not (says_when(m.group(4)) or re.search(rf"\d|\bпуст|{NOBODY}", m.group(4))):
+        return None
+    said = m.group(2) if m.group(2) == "None" or m.group(2)[0] in "\"'«" else f'"{m.group(2)}"'
+    gap = m.group(3) if m.group(3).strip() else m.group(3) if re.match(rf"{HEAD_WORD}|(?:в\s+|во\s+всех\s+|для\s+)?{ELSE_WORDS}", m.group(4)) else " - "
+    return said + (" - " if "(" in gap else gap) + (m.group(4).rstrip(" .,").removesuffix(")") if "(" in gap and m.group(4).count("(") < m.group(4).count(")") else m.group(4))
+
+
+def answer_last(piece, fn):
+    """«1-5: "бизнес"», «для рядов от 6 до 30 "эконом"», «остальные: None» -> (условие, ответ): сначала условие, ответ в конце. Иначе None."""
+    known, _ = known_answers(fn)
+    figures = [rf"(?<![\w.,-]){re.escape(str(v))}(?![\w.,])" for _, v in constant_returns(fn) if not isinstance(v, str)]
+    m = re.match(rf"^(.*\d.*?)\s*(?:->|=>|\s[-—]|[:=])\s*({'|'.join(figures)})\W*$", piece) if figures else None
+    if m:                                       # «1-11: 5»
+        return m.group(1), m.group(2)
+    m = re.match(rf"^(.*?)\s*(?:->|=>|[-—:=,]|\bто\b|\bвозвращает\b|\bверн[её]т\b|\s)\s*(?:(?:это|будет|ответ|слово|строка)\s+)?({known})\W*$", piece)
+    if m is None or not m.group(1) or re.search(known, m.group(1)) or not re.search(rf"\d|{ELSE_WORDS}|\bпуст|{NOBODY}", m.group(1)):
+        return None
+    return m.group(1), m.group(2)
+
+
+INTERVAL = rf"([\[(])\s*({NUM})\s*[;,]\s*({NUM})\s*([\])])"             # [10; 20)
+
+
+def split_answers(row, fn):
+    """Несколько ответов в одной строке через запятую или «и»: «"бизнес" (1-5), "эконом" (6-30)» -> [«"бизнес" (1-5)», «"эконом" (6-30)»]."""
+    known, _ = known_answers(fn)
+    row = re.sub(INTERVAL, lambda m: f"{'не меньше' if m.group(1) == '[' else 'больше'} {m.group(2)} и {'не больше' if m.group(4) == ']' else 'меньше'} {m.group(3)}", row)
+    parts = [x for piece in row.split(";") for x in NEXT_ANSWER.split(piece)]
+    out = []
+    for piece in parts:
+        start = 0
+        for m in re.finditer(rf"[,.]\s+(?:(?:или|либо|и|а)\s+)?(?=(?:[^\W\d_]+\s+){{0,4}}?(?:{known}))", piece):
+            before, after = piece[start:m.start()], piece[m.end():]
+            if (answer_first(before.strip(), fn) or IF_FIRST.match(before.strip())) and answer_first(after.strip(), fn):
+                out.append(before)
+                start = m.end()
+        tail = piece[start:]
+        halves = [x for x in re.split(r",\s+(?:(?:или|либо|и|а)\s+)?", tail) if x.strip()]
+        out += halves if len(halves) > 1 and all(answer_last(x.strip(), fn) for x in halves) else [tail]
+    return out
 
 
 def result_pieces(file, fn):
     """«Результат» по частям: [(номера строк, текст)]. Часть кончается на «;» или там, где новая строка начинает новый ответ; перенос
     посреди фразы («"хорошо", если» и строкой ниже «75 <= points < 90») часть не рвёт."""
-    out, left, words = [], None, [v for _, v in constant_returns(fn) if isinstance(v, str) and re.search(r"[^\W\d_]", v)]      # "250" - не слово
+    out, left = [], None
     for n, row in spec_rows(file, fn, "result"):
-        for k, piece in enumerate(part for x in row.split(";") for part in NEXT_ANSWER.split(x)):
-            piece = plain_words_quoted(piece.strip(), words)
+        for k, piece in enumerate(split_answers(row, fn)):
+            piece = piece.strip()
+            begins = answer_first(piece, fn)
+            piece = begins or piece
             if k and left is not None:
                 out.append(left)
                 left = None
@@ -13469,7 +13828,7 @@ def result_pieces(file, fn):
                 continue
             if left is not None:
                 done = left[1].rstrip(" ,.")
-                fresh = CLAUSE_HEAD.match(piece) or re.match(rf"^{HEAD_WORD}", piece) and IF_FIRST.search(done) or IF_FIRST.match(piece) and not says_when(done)
+                fresh = begins or CLAUSE_HEAD.match(piece) or re.match(rf"^{HEAD_WORD}", piece) and IF_FIRST.search(done) or IF_FIRST.match(piece) and not says_when(done)
                 if fresh and not UNFINISHED_END.search(done):
                     out.append(left)
                     left = None
@@ -13480,7 +13839,7 @@ def result_pieces(file, fn):
 def result_clauses(file, fn):
     """Строки «Результата» по частям: [{line, rows, text, value, groups, other}]. value - ответ (число, текст, None; Ellipsis - не
     назван), groups - когда он (None - по словам не понять), other - «иначе»."""
-    out = []
+    out, size = [], bool((measured(file, fn) or {}).get("size"))
     for rows, piece in result_pieces(file, fn):
         text = re.sub(r"^(?:или|либо|и|а|or)\s+", "", piece.rstrip(" .,"))
         text = re.sub(rf"^[^:;\d\"'«»]*:\s*(?={LEAD_WORD}{ANSWER}\s*{UNIT_WORD}\s*,?\s*[-—]?\s*{HEAD_WORD})", "", text)      # «плата: 0, если ...»
@@ -13489,15 +13848,26 @@ def result_clauses(file, fn):
             re.match(rf"^({ANSWER})\s*(?:евро\b)?\s*[,-]?\s*(?:в\s+|во\s+всех\s+|для\s+всех\s+|для\s+)?{ELSE_WORDS}", text)
         m = re.match(rf"^({ANSWER})\s*{UNIT_WORD}\s*,?\s*[-—:]?\s*{HEAD_WORD}\s*(.*)$", text) or \
             re.match(rf"^({ANSWER})\s*[-—:]\s*(.+)$", text)
+        if m and re.match(r"\d+\s*[-–—]\s*\d", text) and constant_returns(fn) and not any(str(v) == m.group(1) for _, v in constant_returns(fn)):
+            m = None                            # «1-5: "бизнес"» начинается не с ответа, а с условия
         back = None if m or other else re.match(
             rf"^(?:если|при|когда)\s+(.*?)\s*,?\s*(?:(?:->|=>|[-—:=]|то\b|возвращает|верн[её]т)\s*)+({ANSWER})\s*(?:[^\W\d]+\.?)?$", text)
+        ends = answer_last(text, fn) if not (m or other or back) else None
+        if ends:
+            answer = ends[1] if ends[1] == "None" or ends[1][0] in "\"'«" or re.fullmatch(NUM, ends[1]) else f'"{ends[1]}"'
+            other = re.search(ELSE_WORDS, ends[0]) and not re.search(r"\d", ends[0]) and re.match(r"(.+)", answer)
+            back = None if other else re.match(r"(.*)\0(.*)", ends[0] + "\0" + answer)
         if not (other or m or back):
             out.append({"line": rows[0], "rows": rows, "text": text, "value": Ellipsis, "groups": None, "other": False})
             continue
         said, when = (other.group(1), "") if other else (m.group(1), m.group(2)) if m else (back.group(2), back.group(1))
         value = None if said == "None" else said == "True" if said in ("True", "False") else said[1:-1] if said[0] in "\"'«" else number_of(said)
-        out.append({"line": rows[0], "rows": rows, "text": text, "value": value, "groups": None if other else clause_condition(when),
-                    "other": bool(other)})
+        groups = None if other else clause_condition(when, size)
+        rest = re.fullmatch(rf"(?:\W|\b(?:если|их|игроков|элементов|это|он|она|оно)\b)*({LESS}|{MORE})(?:\W|\b(?:игроков|элементов)\b)*", when)
+        if rest and groups is None and out and out[-1]["groups"]:       # «до 4 - "играем"; если больше - "много"»: граница та же
+            marks = [n for g in out[-1]["groups"] for _, n, _ in g]
+            groups = [[(">", max(marks), rest.group(1))]] if re.fullmatch(MORE, rest.group(1)) else [[("<", min(marks), rest.group(1))]]
+        out.append({"line": rows[0], "rows": rows, "text": text, "value": value, "groups": groups, "other": bool(other)})
     return out
 
 
@@ -13561,22 +13931,69 @@ def number_param_only(file, fn):
     return None
 
 
+LENGTH_TYPES = {"list": ("списк", "списке", "список", lambda n: list(range(1, n + 1))), "tuple": ("кортеж", "кортеже", "кортеж", lambda n: tuple(range(1, n + 1))),
+                "str": ("текст", "тексте", "текст", lambda n: ("абвгдежзиклмнопрстуфхцчшщэюя" * (n // 28 + 1))[:n])}
+
+
+def length_of(node, name):
+    """len(players), где players - параметр name."""
+    return isinstance(node, ast.Call) and call_name(node) == "len" and len(node.args) == 1 and isinstance(node.args[0], ast.Name) and node.args[0].id == name
+
+
+def length_param_only(file, fn):
+    """У функции один параметр - список (или текст), и код смотрит только на его длину: (имя, тип) или None."""
+    args = [a for a in fn.args.args if a.arg != "self"]
+    if len(args) != 1 or fn.args.vararg or fn.args.kwarg:
+        return None
+    name, note = args[0].arg, args[0].annotation
+    word = note.value.id if isinstance(note, ast.Subscript) and isinstance(note.value, ast.Name) else (declared_types(file, fn)[0][-1:] or [None])[0]
+    if word not in LENGTH_TYPES:
+        return None
+    over = {id(c): p for p in own_statements(fn) for c in ast.iter_child_nodes(p)}
+    for n in own_statements(fn):
+        if isinstance(n, ast.Name) and n.id == name:
+            up = over.get(id(n))
+            empty = isinstance(up, ast.Compare) and any(isinstance(c, (ast.List, ast.Tuple)) and not c.elts or isinstance(c, ast.Constant) and c.value == "" for c in [up.left] + up.comparators)
+            if not (length_of(up, name) or empty or isinstance(up, ast.UnaryOp) and isinstance(up.op, ast.Not) or isinstance(up, ast.If) and up.test is n):
+                return None
+    return (name, word) if any(length_of(n, name) for n in own_statements(fn)) else None
+
+
+def measured(file, fn):
+    """По чему функция выбирает ответ - по одному числу или по длине одного списка (текста): {"name", "whole" - только целые, "size" - это
+    длина, "type", "make" - вход с такой мерой, "on" - «на 5» / «на списке из 5», "about" - «age = 5» / «список из 5»}. Иначе None."""
+    one = number_param_only(file, fn)
+    if one is not None:
+        return {"name": one[0], "whole": one[1], "size": False, "type": "int" if one[1] else "float", "make": lambda x: x, "on": lambda x: f"на {x!r}", "about": lambda x: f"{one[0]} = {x!r}"}
+    one = length_param_only(file, fn)
+    if one is None:
+        return None
+    _, where, what, make = LENGTH_TYPES[one[1]]
+    of = " из {}" if one[1] != "str" else " из {} символов"
+    return {"name": one[0], "whole": True, "size": True, "type": one[1], "make": make, "on": lambda x: f"на пустом {where}" if x == 0 else f"на {where}" + of.format(x),
+            "about": lambda x: f"пустой {what}" if x == 0 else what + of.format(x)}
+
+
 def plain_number(node):
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
         node = node.operand
     return isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool)
 
 
-def code_edges(fn, name):
-    """Числа, с которыми код сравнивает параметр: границы."""
+def code_edges(fn, name, size=False):
+    """Числа, с которыми код сравнивает параметр (size - его длину): границы."""
     out = set()
     for n in own_statements(fn):
         if isinstance(n, ast.Compare):
             sides = [n.left] + n.comparators
             for a, b in zip(sides, sides[1:]):
                 for x, y in ((a, b), (b, a)):
-                    if isinstance(x, ast.Name) and x.id == name and plain_number(y):
+                    if (length_of(x, name) if size else isinstance(x, ast.Name) and x.id == name) and plain_number(y):
                         out.add(ast.literal_eval(y))
+                    elif size and isinstance(x, ast.Name) and x.id == name:
+                        out.add(0)              # players == []
+        elif size and isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not) and isinstance(n.operand, ast.Name) and n.operand.id == name:
+            out.add(0)
     return out
 
 
@@ -13584,22 +14001,46 @@ def shown_answer(v):
     return repr(v).replace("'", '"') if isinstance(v, str) else repr(v)
 
 
+def when_part(text):
+    """Условие строки «Результата»: то, что после «если»."""
+    return text.split("если", 1)[-1]
+
+
+def other_bound(said, sign, new):
+    """«1-5», «1 <= row <= 5» - два числа в одной фразе: заменить нижнее (sign > или >=) или верхнее."""
+    marks = list(re.finditer(r"(?:(?<![\w.)\]])-)?\d+(?:[.,]\d+)?", said))         # «1-3»: чёрточка между числами - не минус
+    m = marks[0] if sign in (">", ">=") else marks[-1]
+    return said[:m.start()] + str(new) + said[m.end():]
+
+
+def put_bound(unit, fn, clause, said, new, good):
+    """Строка файла, где фраза said заменена на new, - если фраза там одна и новое условие и правда такое, как надо: (было, стало) или None."""
+    line = next((x for x in (source_line(unit.file, r) for r in clause["rows"]) if x.count(said) == 1), None)
+    if line is None or clause["text"].count(said) != 1:
+        return None
+    groups = clause_condition(when_part(clause["text"].replace(said, new)), bool((measured(unit.file, fn) or {}).get("size")))
+    return (line.strip(), line.replace(said, new).strip()) if groups and good(groups) else None
+
+
 def edge_edit(unit, fn, clause, number, take):
     """Строка спецификации с другой границей. take - число должно подходить под эту строку. (было, стало) или None."""
+    ints = isinstance(number, int) and (measured(unit.file, fn) or {}).get("whole")         # целые: «от 1 до 5», а не «от 1 и меньше 6»
     for g in clause["groups"]:
         for sign, n, said in g:
-            if n != number:
+            if n != number or not re.search(NUM, said):
                 continue
             num, word = re.search(NUM, said).group(0), re.match(r"[<>=≤≥]", said) is not None
-            if said.startswith("до"):               # «до 30 включительно», «до 30 (не включая)» - меняется вся фраза
+            if len(re.findall(NUM, said)) > 1:      # «1-5», «1 <= row <= 5»
+                if not ints or not take and sign not in ("<=", ">=") or take and sign not in ("<", ">"):
+                    continue
+                new = other_bound(said, sign, number + (1 if (sign in (">", ">=")) is not take else -1))
+            elif said.startswith("до"):             # «до 30 включительно», «до 30 (не включая)» - меняется вся фраза
                 tail = rf"(?:\s*,?\s*\(?\s*(?:{NO_EDGE}|{WITH_EDGE})\w*\s*\)?)?"
-                m = re.search(rf"(\bот\s+{NUM}\s+)?({re.escape(said)}{tail})", clause["text"])
+                m = re.search(rf"(\bот\s+{NUM}\s+(?:и\s+)?)?({re.escape(said)}{tail})", clause["text"])
                 said = m.group(2) if m else said
-                ints = isinstance(number, int) and (number_param_only(unit.file, fn) or (0, False))[1]        # целые: «от 1 до 5», а не «от 1 и меньше 6»
                 new = f"до {num} включительно" if take else f"до {number - 1}" if ints and m and m.group(1) else \
                     f"и меньше {num}" if m and m.group(1) else f"меньше {num}"
-            elif not take and sign == ">=" and re.match(r"(?:от|с)\s", said) and re.search(rf"{re.escape(said)}\s+до\b", clause["text"]) and \
-                    (number_param_only(unit.file, fn) or (0, False))[1]:
+            elif not take and sign == ">=" and re.match(r"(?:от|с)\s", said) and re.search(rf"{re.escape(said)}\s+(?:и\s+)?до\b", clause["text"]) and ints:
                 new = said.replace(num, str(int(number) + 1))
             elif take and sign in ("<", ">"):
                 new = f"{sign}= {num}" if word else f"не {'больше' if sign == '<' else 'меньше'} {num}"
@@ -13607,27 +14048,31 @@ def edge_edit(unit, fn, clause, number, take):
                 new = f"{sign[0]} {num}" if word else f"{'меньше' if sign == '<=' else 'больше'} {num}"
             else:
                 continue
-            line = next((x for x in (source_line(unit.file, r) for r in clause["rows"]) if x.count(said) == 1), None)
-            if line is None or clause["text"].count(said) != 1:
-                continue
-            groups = clause_condition(clause["text"].replace(said, new).split("если", 1)[-1])     # новая граница и правда другая
-            if groups and holds(groups, number) is take:
-                return line.strip(), line.replace(said, new).strip()
+            made = put_bound(unit, fn, clause, said, new, lambda groups: holds(groups, number) is take)       # новая граница и правда другая
+            if made:
+                return made
     return None
 
 
-def edge_next(unit, clause, number):
+def edge_next(unit, fn, clause, number):
     """Целые числа: «от 7 до 30» -> «от 6 до 30», «до 4» -> «до 5», когда рядом стоящее число отвечает так же. (было, стало) или None."""
     for g in clause["groups"]:
         for sign, n, said in g:
-            if not (sign == ">=" and n == number + 1 or sign in ("<=", "до") and n == number - 1):
+            if not (sign == ">=" and n == number + 1 or sign in ("<=", "до") and n == number - 1) or not re.search(NUM, said):
                 continue
-            new = said.replace(re.search(NUM, said).group(0), str(number))
-            line = next((x for x in (source_line(unit.file, r) for r in clause["rows"]) if x.count(said) == 1), None)
-            groups = clause_condition(clause["text"].replace(said, new).split("если", 1)[-1])
-            if line is not None and clause["text"].count(said) == 1 and groups and holds(groups, number) is not False:
-                return line.strip(), line.replace(said, new).strip()
+            made = put_bound(unit, fn, clause, said, other_bound(said, sign, number), lambda groups: holds(groups, number) is not False)
+            if made:
+                return made
     return None
+
+
+def unread(clause, values):
+    """В строке есть числа или несколько ответов сразу, а условие из неё не вышло. «None, если такого ряда нет» - не из таких."""
+    text = clause["text"]
+    named = [v for v in values if value_said(v, text)]
+    for v in named:
+        text = re.sub(rf"[\"'«]?(?<![\w.]){re.escape(str(v))}(?![\w.])[\"'»]?", " ", text, count=1)
+    return re.search(r"\d", text) is not None or len(set(map(repr, named))) > 1 or clause["value"] is Ellipsis and bool(named)
 
 
 def short_clause(clause, limit=60):
@@ -13646,7 +14091,7 @@ def names_only(text, values):
     """В строке одни ответы («"бизнес" или "эконом"») и ни слова, на какой вход какой."""
     for v in values:
         text = re.sub(rf"[\"'«]?(?<![\w.]){re.escape(str(v))}(?![\w.])[\"'»]?", " ", text)
-    return not says_when(text) and not re.search(r"\d", text)
+    return not says_when(text) and not re.search(r"\d|\bпуст", text)
 
 
 def result_to_check(unit, fn):
@@ -13659,7 +14104,7 @@ def result_to_check(unit, fn):
         return None if task.get("bugs") else "spec"
     if fn.name in (task.get("start") or {}):
         return None
-    return "spec" if sheet_calls_it(task, fn.name) and not any(
+    return "spec" if sheet_calls_it(task, fn.name, said=False) and not any(
         f["kind"] in ("sheetcall", "testfail", "testcrash") and f["file"] == unit.file and cell_of(unit.file, f["line"]) == unit.cell for f in FOUND) else "?"
 
 
@@ -13709,7 +14154,7 @@ def check_result_lines(unit, sandbox):
                      f"    {shown_answer(v)}, если ..."],
                     "Иначе по спецификации не узнать, что функция так отвечает.", "lost")
             continue
-        if len({repr(v) for _, v in returns}) > 1 and not says_when(text):
+        if len({repr(v) for _, v in returns}) > 1 and names_only(text, [v for _, v in returns]):
             r, v = returns[0]
             told_at(first, f"«{label}» называет ответы, но не говорит, когда какой",
                     [f"К каждому ответу допиши условие. Для {shown_answer(v)} посмотри, когда код доходит до строки {r.lineno}:", f"    {shown_answer(v)}, если ..."],
@@ -13723,57 +14168,78 @@ def check_result_lines(unit, sandbox):
                     [f"К каждому ответу допиши условие. Для {shown_answer(v)} посмотри, когда код доходит до строки {r.lineno}:", f"    {shown_answer(v)}, если ..."],
                     "По такой спецификации не узнать, что функция ответит на твой вход.", "when")
             continue
-        one = number_param_only(unit.file, fn)
-        if one is None or not said:
+        one = measured(unit.file, fn)
+        if one is None:
             continue
-        name, whole = one
+        name, whole, size = one["name"], one["whole"], one["size"]
+
+        def not_read():
+            """Строку «Результата» с ответом функции разобрать не вышло: сказать об этом, а не молчать (СР3-1: «ряд от 5» рядом с «до 5» прошло как верное)."""
+            if whose != "spec" or not kinds:
+                return                          # ответы считают, а не пишут словами: сверять по строкам нечего
+            marks = sorted(x for x in code_edges(fn, name, size) if not size or x <= 60)
+            dim = next((c for c in clauses if not c["other"] and not c["groups"] and unread(c, [v for _, v in kinds])), None)
+            if not marks or dim is None:
+                return
+            x, v = marks[-1], dim["value"] if dim["value"] is not Ellipsis else next((v for _, v in kinds if value_said(v, dim["text"])), returns[0][1])
+            add(6, "!", unit.file, dim["line"], f"не смог сверить с кодом: «{short_clause(dim, 44)}»",
+                [f"Проверь сам: возьми число на границе, запусти {fn.name}({one['make'](x)!r}) и пройди по всем строкам «{label}». Подойти должна ровно одна.",
+                 "Или запиши условие проще, тогда сверю я:", f"    {shown_answer(v)}, если {'в ' if size else ''}{name} от ... до ..."],
+                "Я понимаю «от», «до», «больше», «меньше», «не меньше», «пустой», «иначе» и знаки <=, >=.", kind="specunclear", key=f"specunclear:{fn.name}")
+        if not said:
+            not_read()
+            continue
         vague = next((c for c in said if not c["other"] and c["groups"] is None and c["value"] is not None and
                       not re.search(r"\d", c["text"].split("если", 1)[-1]) and "если" in c["text"] and
-                      not re.search(OTHER_MEANING, c["text"].split("если", 1)[-1]) and
+                      not re.search(OTHER_SIZE if size else OTHER_MEANING, c["text"].split("если", 1)[-1]) and
                       any(v == c["value"] and isinstance(unit.parent.get(r), (ast.If, ast.FunctionDef)) for r, v in returns)), None)
-        if vague is not None and code_edges(fn, name):
+        if vague is not None and code_edges(fn, name, size):
             r = next(r for r, v in returns if v == vague["value"])
-            told_at(vague["line"], f"«{short_clause(vague, 44)}» - непонятно, при каких {name}",
+            told_at(vague["line"], f"«{short_clause(vague, 44)}» - непонятно, " + (f"сколько это в {name}" if size else f"при каких {name}"),
                     [f"В коде это граница с числами. Посмотри, когда срабатывает return в строке {r.lineno}, и напиши числами:",
                      f"    {shown_answer(vague['value'])}, если {name} ..."], "Тот, кто вызывает функцию, не знает, что ты считаешь маленьким "
                     "или большим.", "vague")
             continue
         clear = [c for c in said if c["groups"]]
         whole_text = all(c["groups"] or c["other"] for c in clauses)
-        edges = sorted(code_edges(fn, name) | {n for c in clear for g in c["groups"] for _, n, _ in g})
+        edges = sorted(code_edges(fn, name, size) | {n for c in clear for g in c["groups"] for _, n, _ in g})
         points = sorted({x for e in edges for x in ((e - 1, e, e + 1) if whole or isinstance(e, int) else (e - 0.5, e, e + 0.5))} |
                         (set() if whole else {e + d for e in edges for d in (-0.5, 0.5)}))
-        pre = re.sub(rf"\b{name}\b|[,.;:()\s]|\b(?:нет|это|является|число\w*|числ\w+|цел\w+|вещественн\w+|int|float|или|и)\b|[-—]", "", spec.get("pre") or "")
-        limits = clause_condition(spec.get("pre") or "") or []
+        points = [x for x in points if 0 <= x <= 60] if size else points
+        pre = "" if size else re.sub(rf"\b{name}\b|[,.;:()\s]|\b(?:нет|это|является|число\w*|числ\w+|цел\w+|вещественн\w+|int|float|или|и)\b|[-—]", "", spec.get("pre") or "")
+        limits = clause_condition(spec.get("pre") or "", size) or []
         named = {n for c in clear for g in c["groups"] for _, n, _ in g}
         for x in points:
             if limits and holds(limits, x) is False or whole and not float(x).is_integer():
                 continue
             if pre and not limits and x not in named:
                 continue                        # предусловие не понято («неотрицательное»): такой вход оно могло и запретить
-            real, trouble = run_with(unit, sandbox, fn, (x,))
+            real, trouble = run_with(unit, sandbox, fn, (one["make"](x),))
             if trouble is not None:
                 continue
             sure = [c for c in clear if surely_holds(c, clear, x, whole) is True]        # «от 10 до 19; от 20 до 29»: само 19 здесь входит
             maybe = [c for c in clear if surely_holds(c, clear, x, whole) is None]
             if maybe and not sure and whole and same_answer(real, maybe[0]["value"]):
                 continue                        # целые числа, «от 6 до 30; иначе None»: так и читают - вместе с 30
-            call, got = f"{fn.name}({x!r})", shown_answer(real)
+            call, got = f"{fn.name}({one['make'](x)!r})", shown_answer(real)
             wrong = sure[0] if sure and not any(same_answer(real, c["value"]) for c in sure) else None      # «3, если не больше 120» после «0,
             twice = [c for c in sure if any(n == x for g in c["groups"] for _, n, _ in g)]                  # если не больше 30» читают по порядку
             other = next((c for c in twice if not same_answer(real, c["value"])), None) if len(twice) > 1 else None
+            if other is None and whole and sure and maybe and not same_answer(sure[0]["value"], maybe[0]["value"]):
+                twice = [maybe[0], sure[0]]     # целые: «от 1 до 5» и «5 и больше» - само 5 есть в обеих строках
+                other = next((c for c in twice if not same_answer(real, c["value"])), None)
             if other is not None:               # «от 20 до 30 включительно» и тут же «0, если не меньше 30»
                 edit = edge_edit(unit, fn, other, x, False)
-                told_at(other["line"], f"на {x!r} «{label}» обещает сразу два ответа: " + " и ".join(shown_answer(c["value"]) for c in twice[:2]),
-                        [f"Запусти {call}: код возвращает {got}. Из второй строки убери само это число" + (":" if edit else ".")],
+                told_at(other["line"], f"{one['on'](x)} «{label}» обещает сразу два ответа: " + " и ".join(shown_answer(c["value"]) for c in twice[:2]),
+                        [f"Запусти {call}: код возвращает {got}. Из строки «{short_clause(other, 50)}» убери само это число" + (":" if edit else ".")],
                         "На один вход - один ответ.", "edge", *(edit or (None, None)))
                 break
             if wrong is not None:
                 edit = edge_edit(unit, fn, wrong, x, False)
                 inner = next((y for y in (x + 1, x - 1) if surely_holds(wrong, clear, y, whole) is True), None)
-                if edit and inner is not None and not same_answer(run_with(unit, sandbox, fn, (inner,))[0], wrong["value"]):
+                if edit and inner is not None and not same_answer(run_with(unit, sandbox, fn, (one["make"](inner),))[0], wrong["value"]):
                     edit = None                 # не сходится вся строка, а не одна граница: ответы перепутаны
-                told_at(wrong["line"], f"на {x!r} «{label}» обещает {shown_answer(wrong['value'])}, а код возвращает {got}",
+                told_at(wrong["line"], f"{one['on'](x)} «{label}» обещает {shown_answer(wrong['value'])}, а код возвращает {got}",
                         [f"Запусти {call} и сравни со строкой «{short_clause(wrong)}». " +
                          (("" if whose == "spec" else "Если прав код, то ") + ("само" if whose == "?" else "Само") + " это число под неё не подходит:" if edit else
                           "Перепиши её так, как на самом деле отвечает код." if whose == "spec" else "Они расходятся.")],
@@ -13791,27 +14257,29 @@ def check_result_lines(unit, sandbox):
             near = next((c for c in clear if same_answer(real, c["value"]) and any(n == x for g in c["groups"] for _, n, _ in g)), None)
             if near is not None:
                 edit = edge_edit(unit, fn, near, x, True)
-                told_at(near["line"], f"про {name} = {x!r} «{label}» молчит, а код возвращает {got}",
+                told_at(near["line"], f"про {one['about'](x)} «{label}» молчит, а код возвращает {got}",
                         [f"Запусти {call}: ответ {got}. А строка «{short_clause(near)}» само это число не берёт" + (". Поправь границу:" if edit else ".")],
                         "Границу проверяют отдельным вызовом: рядом с ней всё сходится.", "edge", *(edit or (None, None)))
                 break
-            beside = next(((c, edit) for c in clear if whole and same_answer(real, c["value"]) for edit in [edge_next(unit, c, x)] if edit), None)
+            beside = next(((c, edit) for c in clear if whole and same_answer(real, c["value"]) for edit in [edge_next(unit, fn, c, x)] if edit), None)
             if beside is not None:
-                told_at(beside[0]["line"], f"про {name} = {x!r} «{label}» молчит, а код возвращает {got}",
+                told_at(beside[0]["line"], f"про {one['about'](x)} «{label}» молчит, а код возвращает {got}",
                         [f"Запусти {call}: ответ {got}. А строка «{short_clause(beside[0])}» это число не берёт. Поправь границу:"],
                         "Границу проверяют отдельным вызовом: рядом с ней всё сходится.", "edge", *beside[1])
                 break
             if whole_text and not any(c["other"] for c in clauses):
-                told_at(first, f"про {name} = {x!r} «{label}» молчит, а код возвращает {got}",
+                told_at(first, f"про {one['about'](x)} «{label}» молчит, а код возвращает {got}",
                         [f"Запусти {call} и допиши, что функция отвечает на такой вход, или запрети его в «{LABELS[spec_style(unit)]['pre']}»."],
                         "Полная спецификация отвечает на каждый вход, который разрешает.", "edge")
                 break
+        else:
+            not_read()
 
 
 # ------------------------------------------------ тест не прошёл, а листа нет: кто прав, решает «Результат» (PL4)
-def sheet_calls_it(task, name):
-    """Есть ли на листе вызов этой функции (вызов бывает и частью выражения: a.total() == 3)."""
-    return any(isinstance(n, ast.Call) and call_name(n) == name for c in (task or {}).get("calls") or [] if "call" in c
+def sheet_calls_it(task, name, said=True):
+    """Есть ли на листе вызов этой функции (вызов бывает и частью выражения: a.total() == 3). said - считать ли требования, сказанные словами."""
+    return any(isinstance(n, ast.Call) and call_name(n) == name for c in (task or {}).get("calls") or [] if "call" in c and (said or not c.get("said"))
                for n in ast.walk(ast.parse(c["call"], mode="eval")))
 
 
@@ -13821,6 +14289,18 @@ def sheet_judges(unit, fn):
     return sheet_calls_it(task, fn.name)
 
 
+def none_from_result(unit, fn, inputs):
+    """Условие для if из строки «None, если age меньше 1»: ["age < 1"], если под него подходят все эти входы. Иначе []."""
+    one, inputs = number_param_only(unit.file, fn), [x for x in inputs if isinstance(x, (int, float)) and not isinstance(x, bool)]
+    if one is None or not inputs:
+        return []
+    for c in result_clauses(unit.file, fn):
+        for g in c["groups"] or () if c["value"] is None else ():
+            if len(g) == 1 and g[0][0] in ("<", "<=", ">", ">=") and any(holds([g], x) is True for x in inputs):
+                return [f"{one[0]} {g[0][0]} {g[0][1]}"]
+    return []
+
+
 def refuses_type(clauses):
     """«None, если ... не целое число»: про неправильный тип «Результат» сказал прямо."""
     return any(c["value"] is None and re.search(r"\bне\s+(?:целое|целым|число|числом|int\b)", c["text"]) for c in clauses)
@@ -13828,17 +14308,24 @@ def refuses_type(clauses):
 
 def promised(unit, fn, values):
     """Что «Результат» обещает на этот вход: ответ или Ellipsis - по словам не понять (или обещано разное)."""
-    one = number_param_only(unit.file, fn)
-    if one is not None and len(values) == 1 and not isinstance(values[0], (int, float)):
+    one = measured(unit.file, fn)
+    if one is None or len(values) != 1:
+        return Ellipsis
+    x = values[0]
+    if one["size"]:
+        if not isinstance(x, (list, tuple, str)):
+            return Ellipsis
+        x = len(x)
+    elif not isinstance(x, (int, float)):
         return None if refuses_type(result_clauses(unit.file, fn)) else Ellipsis
-    if one is None or len(values) != 1 or not isinstance(values[0], (int, float)) or isinstance(values[0], bool):
+    if isinstance(x, bool):
         return Ellipsis
     clauses = result_clauses(unit.file, fn)
     known = [c for c in clauses if c["value"] is not Ellipsis]
-    if one[1] and isinstance(values[0], float) and refuses_type(known):
+    if one["whole"] and isinstance(x, float) and refuses_type(known):
         return None                             # «от 0 до 179» - про целые, а 90.5 - «не целое число»
     clear = [c for c in known if c["groups"]]
-    state = [(c, surely_holds(c, clear, values[0], one[1])) for c in clear]
+    state = [(c, surely_holds(c, clear, x, one["whole"])) for c in clear]
     sure = [c for c, h in state if h is True]
     if sure:
         return sure[0]["value"] if len({repr(c["value"]) for c in sure}) == 1 else Ellipsis
@@ -13880,10 +14367,12 @@ def tests_by_result(unit, sandbox):
 
 def spec_cases(unit, fn):
     """Вызовы на границах «Результата» с обещанными ответами - в том же виде, что test_answers: ими проверяют правку, когда тестов мало."""
-    if number_param_only(unit.file, fn) is None:
+    one = measured(unit.file, fn)
+    if one is None:
         return []
     edges = {n for c in result_clauses(unit.file, fn) for g in c["groups"] or () for _, n, _ in g}
-    promises = [(x, promised(unit, fn, [x])) for x in sorted({y for e in edges for y in (e - 1, e, e + 1)})]
+    marks = [one["make"](x) for x in sorted({y for e in edges for y in (e - 1, e, e + 1)}) if not one["size"] or 0 <= x <= 60]
+    promises = [(x, promised(unit, fn, [x])) for x in marks]
     return [(f"{fn.name}({x!r})", [x], want, 0) for x, want in promises if want is not Ellipsis]
 
 
@@ -14181,6 +14670,12 @@ def type_precondition(fn, names):
     if not names:
         return "нет"
     whole = all(any(a.arg == p and isinstance(a.annotation, ast.Name) and a.annotation.id == "int" for a in fn.args.args) for p in names)
+    if len(names) == 1:                         # players - список
+        note = next((a.annotation for a in fn.args.args if a.arg == names[0]), None)
+        note = note.value if isinstance(note, ast.Subscript) else note
+        kind = {"list": "список", "tuple": "кортеж", "str": "текст", "dict": "словарь"}.get(note.id) if isinstance(note, ast.Name) else None
+        if kind:
+            return f"{names[0]} - {kind}"
     return f"{' и '.join(names)} - " + ("целое число" if whole and len(names) == 1 else "целые числа" if whole else "число" if len(names) == 1 else "числа")
 
 
@@ -14393,9 +14888,12 @@ def data_before(unit, node, name):
         nodes = own_statements(scope) if isinstance(scope, ast.FunctionDef) else scope.body
         hits = [a for a in nodes if isinstance(a, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in a.targets) and
                 (scope is unit.tree or a.lineno < node.lineno)]
+        last = max(hits, key=lambda a: a.lineno) if hits else None
+        if len(hits) > 1 and scope is fn and all(a in fn.body for a in hits) and not any(isinstance(n, ast.Name) and n.id == name and last.lineno < n.lineno < node.lineno for n in nodes):
+            hits = [last]                       # data = [...]; remove(data); ...; data = [...]; remove(data): перед каждым вызовом свои данные
         if hits:
             try:
-                return ast.literal_eval(max(hits, key=lambda a: a.lineno).value) if len(hits) == 1 else Ellipsis
+                return ast.literal_eval(last.value) if len(hits) == 1 else Ellipsis
             except (ValueError, SyntaxError, TypeError):
                 return Ellipsis
     return Ellipsis
@@ -14522,14 +15020,960 @@ def check_every_return(unit, sandbox, fn, claims, spot, sample):
             [f"Рядом с границей всё сходится, а на ней самой - не всегда. Вызови {fn.name}({edge!r}) и допиши ответ."], kind="protocol", key=key)
         return True
     return False
+# ============================================================== лист сделан не весь, и тесты, которые ничего не доказывают (лабы 12-15, РНО3, СР2-7)
+LEFT = []                       # задачи листа, которых в файле ещё нет: {"name", "what", "home", "row"}; row - нужна ли своя строка в списке ячеек
+STRANGE = []                    # ячейки с кодом, в которых не узнать ни одной задачи листа
+
+
+def lab_sheet(profile):
+    """Листы, по которым задачи пишут в файл сами: лабы, РНО. В самостоятельных задачи уже стоят в заготовке."""
+    return profile is not None and not profile.get("starter") and not lab_key(profile).startswith("sr")
+
+
+def title_place(title, profile):
+    """(часть, номер) задачи по заголовку ячейки: «На занятии. Задача 3 «...»», «у 3.1», «3 b», «дз 1», «1 дз». Не понять - None."""
+    low = (title or "").lower()
+    m = re.search(r"\d+", low)
+    if m is None:
+        return None
+    n = int(m.group())
+    parts = {t["part"] for t in profile["tasks"] if t["n"] == n}
+    home = re.search(r"дом[аоу]|(?<!\w)д\s*/?\s*з(?![^\W\d_])|hausauf", low)
+    part = next(iter(parts)) if len(parts) == 1 else 2 if home else 1       # без пометки - на занятии
+    if len(parts) == 1 and part in (1, 2) and (home and part == 1 or part == 2 and re.search(r"заняти|урок|^\W*[уy]\W*\d", low)):
+        return None                             # «дз 4», а дома такой задачи нет: по номеру не судим
+    return (part, n) if part in parts else None
+
+
+def task_names(task):
+    return {n for k in ("named", "classes", "named_classes", "given_classes") for n in task.get(k) or ()}
+
+
+def sheet_left(profile, units, cells):
+    """Каких задач листа в файле ещё нет. Лаба 15 с одной задачей из шести получала «ВСЁ ЧИСТО» (31.12)."""
+    LEFT.clear()
+    STRANGE.clear()
+    if not lab_sheet(profile) or not re.match(r"lab|лаб|rno|рно", PROGRAM_NAME[0].lower()):
+        return                                  # лист угадан по функциям (файл назван иначе): это может быть и не лаба
+    tasks = profile["tasks"]
+    names = [(u, set(u.funcs) | set(u.classes) if u.tree is not None else set(re.findall(r"(?m)^[ \t]*(?:def|class)[ \t]+(\w+)", u.source))) for u in units]
+    every = {n for _, have in names for n in have}
+    shared = {n for t in tasks for n in task_names(t) if sum(n in task_names(x) for x in tasks) > 1}
+    coded = {u.cell for u in units}
+    notes = {title_place(title, profile) for _, _, title in cells if title not in coded}       # ячейка есть, а кода в ней нет
+    if len(cells) < 2 and len(tasks) > 1 and not any((task_names(t) - shared) & every for t in tasks):
+        return                                  # файл не похож на этот лист: молчим
+    STRANGE.extend(u.cell for u in units if u.cell and u.cell != "начало файла" and title_place(u.cell, profile) is None and (u.tree is None or task_for(u, profile) is None))
+    for t in tasks:
+        place, own = (t["part"], t["n"]), task_names(t) - shared
+        here = [u for u in units if u.cell and (title_place(u.cell, profile) == place or u.tree is not None and task_for(u, profile) is t)]
+        if not here and not own & every:
+            if not cells and not own:
+                continue                        # ячеек нет, а имена функций он выбирает сам: узнать задачу не по чему
+            LEFT.append({"name": t["cell"], "what": "пока только комментарии" if place in notes else "нет в файле", "home": t["part"] == 2, "row": place not in notes})
+            continue
+        lost = [n for n in t.get("named") or [] if not any(sheet_twin(n, u, t) for u in here if u.tree is not None) and
+                (n not in every or all(is_empty(u.funcs[n]) for u in units if u.tree is not None and n in u.funcs) and
+                 not any(u.tree is None and n in have for u, have in names))]
+        if lost and any(u.tree is None for u in here) and not own & every:
+            continue                            # ячейка не читается: сначала синтаксис
+        if lost:
+            empty = [n for n in lost if n in every]
+            what = "ещё нет " + word_list(lost) if not empty else ("ещё пустая " if len(lost) == 1 else "ещё пустые ") + word_list(lost)
+            LEFT.append({"name": t["cell"], "what": what, "home": t["part"] == 2, "row": True, "lost": lost})
+
+
+def left_told():
+    """«cross_product пустая, а её результат используется» уже сказано ошибкой: второй раз о ней не пишем, но в «Итог» задача считается."""
+    said = " ".join(f["title"] for f in FOUND if f["sign"] == "✗" and ("пустая" in f["title"] or "не написана" in f["title"]))
+    for x in LEFT:
+        if x.get("lost") and all(re.search(rf"\b{n}\b", said) for n in x["lost"]):
+            x["row"] = False
+
+
+def left_total(profile):
+    """Хвост строки «Итог»: сколько задач листа ещё не сделано."""
+    here, home = [x for x in LEFT if not x["home"]], [x for x in LEFT if x["home"]]
+    if here:
+        return f", не сделано задач: {len(LEFT)} из {len(profile['tasks'])}"
+    return f", дома осталось задач: {len(home)}" if home else ""
+
+
+def left_rows():
+    """Под списком ячеек - задачи листа, которых в файле нет или в которых не хватает функции."""
+    for x in LEFT:
+        if not x["row"]:
+            continue
+        if 4 + len(x["name"]) + 3 + len(x["what"]) <= WIDTH:
+            print(f"  {paint('·', 'dim')} {x['name']}{paint(' · ', 'dim')}{paint(x['what'], 'warn')}")
+        else:
+            print(f"  {paint('·', 'dim')} {x['name']}")
+            say(x["what"], "      ", "warn")
+
+
+def task_words(x):
+    """«На занятии. Задача 2 «Т»» внутри предложения: задача 2 «Т»."""
+    name = re.sub(r"^(?:На занятии|Дома)\.\s*", "", x["name"])
+    return name[:1].lower() + name[1:]
+
+
+def print_left():
+    """Вместо «ВСЁ ЧИСТО», пока лист не закончен: ошибок в написанном нет, а задачи ещё есть."""
+    here = [x for x in LEFT if not x["home"]]
+    style = "warn" if here else "ok"
+    print()
+    bar("━", style)
+    print(paint(" ОШИБОК НЕТ, НО ЛИСТ ЕЩЁ НЕ ГОТОВ" if here else " ЧАСТЬ «НА ЗАНЯТИИ» ГОТОВА", style))
+    bar("━", style)
+    print()
+    if here:
+        first, home = here[0], [x for x in LEFT if x["home"]]
+        say(f"В том, что написано, ошибок я не вижу. Дальше - {task_words(first)}: {'её ещё ' if first['what'] == 'нет в файле' else ''}{first['what']}.", " ")
+        rest = [", ".join(map(task_words, here[1:]))] if here[1:] else []
+        rest += ["дома - " + ", ".join(map(task_words, home))] if home else []
+        if rest:
+            say(f"Потом: {'; '.join(rest)}.", " ")
+    else:
+        say("Ошибок нет. Дома осталось: " + ", ".join(task_words(x) + (f" ({x['what']})" if x["what"] != "нет в файле" else "") for x in LEFT) + ".", " ")
+    if STRANGE:
+        say(f"Ячейку {cell_name(STRANGE[0])} я не узнал. Если это одна из этих задач, назови её, как на листе, например: # %% {LEFT[0]['name']}", " ", "dim")
+
+
+# ------------------------------------------------ программа под функцией, у которой нет примера вывода
+def in_cell_errors(unit, skip=()):
+    lo, hi = min((n.lineno for n in unit.tree.body), default=0), max((n.end_lineno for n in unit.tree.body), default=0)
+    return [f for f in FOUND if f["sign"] == "✗" and f["file"] == unit.file and lo <= f["line"] <= hi and f["kind"] not in skip]
+
+
+def check_program_left(unit, task):
+    """Лаба 13, задача 3: функция и тесты есть, а программы, которая спрашивает и печатает, ещё нет."""
+    ready = [unit.funcs[n] for n in task.get("named") or [] if n in unit.funcs and not is_empty(unit.funcs[n])]
+    if not task.get("asks") or not ready or any(is_input_call(c) for c in ast.walk(unit.tree)) or in_cell_errors(unit):
+        return
+    fn, old = ready[-1], next(iter((task.get("old") or {}).items()), (None, ""))
+    asks = [ast.unparse(st) for st in ast.walk(ast.parse(old[1])) if isinstance(st, ast.Assign) and any(is_input_call(c) for c in ast.walk(st.value))]
+    asks = [re.sub(r"'([^'\"]*)'", r'"\1"', x) for x in asks] or ["... = input(...)"]
+    left = next((u for u in EVERY if u.tree is not None and old[0] in u.funcs), None) if old[0] else None
+    last = max(st.end_lineno for st in unit.tree.body)
+    add(5, "✗", unit.file, last, f"программы ещё нет: {fn.name} вызывают только тесты",
+        [f"{fn.name} считает, а спрашивать и печатать должна программа. Под тестами напиши main:", "    def main():"] + [f"        {x}" for x in asks] +
+        ["        ...", f"        price = {fn.name}(...)" if "price" in fn.name else f"        result = {fn.name}(...)", "        print(...)"] +
+        ["И последней строкой ячейки вызови её: main()." + (f" Старую {old[0]} (строка {left.funcs[old[0]].lineno}) после этого удали." if left else "")],
+        "Для пользователя всё должно работать так же, как раньше.", kind="noprogram", key=f"noprogram:{unit.cell}")
+
+
+# ------------------------------------------------ журнал шагов и число тестов
+def check_journal(unit, task):
+    """Лаба 15, задача 1: «в журнале не меньше пяти шагов»."""
+    need, tests = task.get("journal"), test_functions(unit)
+    if not need or not tests or in_cell_errors(unit):
+        return
+    text = "\n".join(t for _, t in comment_blocks(unit))
+    steps = {m for m in re.findall(r"(?m)^\s*(?:шаг\s*)?(\d+)\s*[.):-]", text, re.I)} or set(
+        range(len([r for r in text.split("\n") if re.search(r"->|тест|ошибк|прош[её]л|протокол", r, re.I)])))
+    if len(steps) >= need:
+        return
+    names = [c.args[2].value for t in tests for c in ast.walk(t) if isinstance(c, ast.Call) and call_name(c) in ASSERT_HELPERS and len(c.args) > 2 and
+             isinstance(c.args[2], ast.Constant) and isinstance(c.args[2].value, str) and c.args[2].value.strip()]
+    lost = [f"«{n.strip()}»" for n in dict.fromkeys(names) if n.strip().lower() not in text.lower()][:2]
+    line = next((n for n, _ in comment_blocks(unit) if n > tests[0].lineno), tests[0].lineno)
+    how = "что показал протокол до правки и что ты после этого изменил"
+    add(7, "✗", unit.file, line, f"в журнале {len(steps)} {plural(len(steps), 'шаг', 'шага', 'шагов')}, а по листу нужно не меньше {need}" if steps else
+        f"журнала ещё нет, а по листу в нём не меньше {need} шагов",
+        [(f"В тестах есть, а в журнале нет: {', '.join(lost)}. Запиши и про них" if lost and steps else "Для каждого теста запиши комментарием") + f": какой тест добавил, {how}. "
+         "Прошёл сразу - так и напиши."], "Без этого пункт листа не засчитывают.", kind="journal", key=f"journal:{unit.cell}")
+
+
+COVER_NAMES = {"len": len, "max": max, "min": min, "type": type, "int": int, "list": list}
+
+
+def covers(when, values):
+    try:
+        return bool(eval(when, {"__builtins__": COVER_NAMES}, dict(zip("abcd", values))))
+    except Exception:
+        return False
+
+
+def check_cover(unit, task):
+    """Тестов меньше, чем просит лист, или нет теста на класс входов, который назван прямо. Для кода коллеги с ошибкой силу тестов подменами не измерить."""
+    for fn in [unit.funcs[n] for n in task.get("tested") or [] if n in unit.funcs]:
+        mine = test_answers(unit, fn)
+        if not mine or any(f["kind"] in ("testcrash", "testhang", "testinput", "testwait") for f in in_cell_errors(unit)):
+            continue
+        lost = [c for c in task.get("cover") or [] if c["call"].split("(")[0] == fn.name and not any(covers(c["when"], v) for _, v, _, _ in mine)]
+        count, need = len({repr(v) for _, v, _, _ in mine}), task.get("mintests") or 0
+        if not lost and count >= need:
+            continue
+        spot = next(t for t in test_functions(unit) if t.lineno <= mine[0][3] <= t.end_lineno)
+        first = lost[0] if lost else None
+        few = f"{'разных ' if count < len(mine) else ''}тестов {count}, а по листу нужно не меньше {need}"
+        title = few if count < need else f"нет теста: {first['what']}"
+        fix = []
+        if first:
+            fix = [f"Не хватает, например, такого: {first['what']}. " if count < need else ""]
+            fix[0] = (fix[0] + first.get("why", "") + " Ожидаемый ответ - из спецификации:").strip()
+            fix.append("    " + test_check_line(unit, first["call"], first["want"], first["what"]))
+            more = [c["what"] for c in lost[1:]]
+            if more:
+                fix.append(f"Ещё нет: {', '.join(more[:4])}{' и других' if len(more) > 4 else ''}.")
+        else:
+            fix = ["Все виды входов уже есть. Добавь ещё один вход со своими числами, например с соседними или с нулём."]
+        add(6, "✗", unit.file, spot.lineno, title, fix, "Ошибку находит только тот тест, который подаёт нужный вход.", kind="cover", key=f"cover:{fn.name}",
+            span=text_span(unit.file, spot.lineno, spot.name))
+
+
+def check_test_data(unit, task):
+    """Лист просит: каждая тест-функция сама готовит данные. А тест берёт учёт снаружи (РНО3, задача 5)."""
+    if not task.get("local"):
+        return
+    made = {t.id: st for st in unit.tree.body if isinstance(st, ast.Assign) and isinstance(st.value, (ast.Dict, ast.List)) for t in st.targets if isinstance(t, ast.Name)}
+    for t in test_functions(unit):
+        name = next((n for n in made if n in names_loaded(t) and n not in assigned_names(t)), None)
+        if name is None:
+            continue
+        st = made[name]
+        rows = f"строки {st.lineno}-{st.end_lineno}" if st.end_lineno > st.lineno else f"строку {st.lineno}"
+        add(6, "!", unit.file, t.lineno, f"{t.name} берёт {name} снаружи, а по листу данные для тестов создают внутри",
+            [f"Скопируй {rows} ({name} = ...) в начало {t.name} и сдвинь на один отступ вправо (выдели и Tab)."],
+            f"Тогда тест не зависит от того, что с {name} сделали другие функции.", kind="testdata", key=f"testdata:{t.name}", span=text_span(unit.file, t.lineno, t.name))
+        return
+
+
+def check_sheet_rest(unit, sandbox, profile):
+    """Требования листа, которые видны, только когда остальное в ячейке уже верно."""
+    task = task_for(unit, profile) if unit.cell else None
+    if task is None or not lab_sheet(profile):
+        return
+    if task.get("tested"):
+        check_cover(unit, task)
+        check_test_data(unit, task)
+        check_journal(unit, task)
+    check_free_params(unit, sandbox, task)
+    check_program_left(unit, task)
+
+
+# ------------------------------------------------ округление, о котором сказано на листе
+def check_rounding(unit):
+    """«net_pay возвращает ..., округлённую до двух знаков», а round в функции нет: на примере листа этого не видно (СР2-7)."""
+    task = sheet_task(unit)
+    if not (task or {}).get("rounds") or in_cell_errors(unit):
+        return                                  # вывод не как в примере - это важнее
+    for name, digits in task["rounds"].items():
+        fn = unit.funcs.get(name)
+        rets = [r for r in own_statements(fn) if isinstance(r, ast.Return) and r.value is not None and not isinstance(r.value, ast.Constant)] if fn is not None else []
+        if not rets or any(isinstance(c, ast.Call) and call_name(c) == "round" for c in own_statements(fn)):
+            continue
+        r = max(rets, key=lambda r: r.lineno)
+        inner = r.value if isinstance(r.value, ast.Call) else None
+        if inner is not None and call_name(inner) in unit.funcs and any(isinstance(c, ast.Call) and call_name(c) == "round" for c in own_statements(unit.funcs[call_name(inner)])):
+            continue
+        line = source_line(unit.file, r.lineno)
+        one = r.lineno == r.end_lineno
+        add(3, "✗", unit.file, r.lineno, f"{name} не округляет ответ, а по листу он округлён до {'двух знаков' if digits == 2 else f'{digits} знаков'}",
+            ["На примере листа этого не видно, а с другими числами вылезет хвост вроде 99.30000000000001:"], "Так сказано в условии про эту функцию.",
+            kind="rounding", key=f"rounding:{name}", node=r.value, before=line.strip() if one else None,
+            after=f"return round({segment(unit, r.value)}, {digits})" if one else None)
+
+
+# ------------------------------------------------ посчитал и никуда не записал
+def check_lost_global(unit):
+    """Функция объявила global positive_count, посчитала в count и закончилась: в positive_count ничего не записано (лаба 14)."""
+    for fn in functions_in(unit.tree):
+        nodes = own_statements(fn)
+        said = {n: g for g in nodes if isinstance(g, ast.Global) for n in g.names}
+        stored = {n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}
+        touched = {base.id for n in nodes if isinstance(n, (ast.Attribute, ast.Subscript)) for base in [n.value] if isinstance(base, ast.Name)}
+        idle = [g for g in said if g not in stored | touched]
+        if not idle:
+            check_global_start(unit, fn, said, nodes)
+            continue
+        reads = {}
+        for n in nodes:
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                up = n
+                while up is not None and not isinstance(up, ast.stmt):
+                    up = unit.parent.get(up)
+                own = isinstance(up, ast.Assign) and any(isinstance(t, ast.Name) and t.id == n.id for t in up.targets)       # count = count + 1
+                reads[n.id] = reads.get(n.id, 0) + (not own)
+        loops = {t.id for n in nodes if isinstance(n, (ast.For, ast.comprehension)) for t in ast.walk(n.target) if isinstance(t, ast.Name)}
+        waste = [n for n in sorted(stored) if n not in said and n not in loops and not reads.get(n) and n not in params_of(fn)]
+        if len(idle) != 1 or len(waste) != 1:
+            continue
+        g, count = idle[0], waste[0]
+        node, tail = said[g], fn.body[-1]
+        pad = " " * fn.body[0].col_offset
+        one = isinstance(tail, ast.Pass)
+        fix = [f"Число есть только в {count}, а это переменная самой функции: после вызова она пропадает."]
+        if node not in fn.body:
+            fix.append(f"Сначала перенеси строку global {g} (сейчас {node.lineno}-я) в начало функции, сразу под спецификацию.")
+        level = "на уровне for" if any(isinstance(n, (ast.For, ast.While)) for n in fn.body) else "без лишнего отступа"
+        fix.append(("Потом вместо" if len(fix) > 1 else "Вместо") + " pass, на том же уровне, запиши ответ:" if one else
+                   ("Потом последней" if len(fix) > 1 else "Последней") + f" строкой функции, {level}, запиши ответ:")
+        if not one:
+            fix.append(f"    {pad}{g} = {count}")
+        add(3, "✗", unit.file, tail.lineno if one else node.lineno, f"{fn.name} считает в {count}, а в {g} ничего не записывает", fix,
+            f"Поэтому после вызова в {g} лежит то же, что и до него.", kind="lostglobal", key=f"lostglobal:{fn.name}", node=tail if one else node,
+            before="pass" if one else None, after=f"{g} = {count}" if one else None)
+
+
+def check_global_start(unit, fn, said, nodes):
+    """positive_count = [] на верхнем уровне, а функция кладёт туда число."""
+    for st in unit.tree.body:
+        if not (isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and st.targets[0].id in said and
+                isinstance(st.value, (ast.List, ast.Dict)) and not (st.value.elts if isinstance(st.value, ast.List) else st.value.keys)):
+            continue
+        g = st.targets[0].id
+        puts = [n.value for n in nodes if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == g for t in n.targets)]
+        counted = {t.id for n in nodes if isinstance(n, ast.AugAssign) and isinstance(n.op, ast.Add) and isinstance(n.value, ast.Constant) for t in [n.target] if isinstance(t, ast.Name)}
+        if puts and all(isinstance(v, ast.Constant) and type(v.value) in (int, float) or isinstance(v, ast.Name) and v.id in counted for v in puts):
+            line = source_line(unit.file, st.lineno).strip()
+            add(7, "!", unit.file, st.lineno, f"{g} сначала {'список' if isinstance(st.value, ast.List) else 'словарь'}, а {fn.name} кладёт туда число",
+                ["Начни с числа:"], "", kind="globalstart", key=f"globalstart:{g}", before=line, after=f"{g} = 0")
+
+
+# ------------------------------------------------ функция ничего не возвращает: тест проверяет то, что она изменила
+def changes_what(unit, fn):
+    """Функция без ответа меняет ("param", имя) или ("global", имя); None - она отвечает через return или только печатает."""
+    if any(isinstance(r, ast.Return) and r.value is not None and not returns_plain_none(r) for r in own_statements(fn)) or is_empty(fn) and fn.returns is None:
+        return None
+    task = sheet_task(unit) or {}
+    sample = (task.get("sample") or {}).get(fn.name)
+    said = [n for g in own_statements(fn) if isinstance(g, ast.Global) for n in g.names]
+    if said:
+        return "global", said[0]
+    param = next((m.group(1) for x in side_effects(fn) for m in [re.match(r"меняет (\w+)$", x)] if m and m.group(1) in params_of(fn)), None)
+    if param:
+        return "param", param
+    if sample:                                  # ещё пустая: что она меняет, знает лист
+        return ("param", params_of(fn)[0]) if params_of(fn) and any(re.match(r"\w+ = ", row) for row in sample[:1]) else ("global", re.search(r"check_equal\((\w+)", sample[-1]).group(1))
+    return None
+
+
+def void_rows(unit, fn, label="обычный случай"):
+    """Строки первого теста функции, которая ничего не возвращает: данные, вызов, сверка того, что изменилось. None - функция отвечает через return."""
+    sample = ((sheet_task(unit) or {}).get("sample") or {}).get(fn.name)
+    if sample:
+        return list(sample)
+    what = changes_what(unit, fn)
+    if what is None:
+        return None
+    args = ["..." for _ in params_of(fn)]
+    if what[0] == "global":
+        return [f"{fn.name}({', '.join(args)})", f"check_equal({what[1]}, ..., \"{label}\")"]
+    args[params_of(fn).index(what[1])] = "data"
+    kind = {"dict": "{...}", "list": "[...]"}.get(guess_param_type(fn, what[1]), "...")
+    return [f"data = {kind}", f"{fn.name}({', '.join(args)})", f"check_equal(data, {kind}, \"{label}\")"]
+
+
+def void_words(unit, fn):
+    """Почему такой тест устроен иначе."""
+    what = changes_what(unit, fn)
+    if what is None:
+        return f"{fn.name} ничего не возвращает, поэтому сравнивают не её ответ, а то, что она сделала"
+    where = f"{what[1]}" if what[0] == "global" else "сам список" if guess_param_type(fn, what[1]) == "list" else "сам словарь" if guess_param_type(fn, what[1]) == "dict" else what[1]
+    return f"{fn.name} ничего не возвращает, поэтому сравнивают не её ответ, а {where} после вызова"
+
+
+def state_checked(unit, fn, tests, what):
+    """Сверяет ли хоть один тест то, что функция изменила."""
+    for t in tests:
+        given = {a.id for c in ast.walk(t) if isinstance(c, ast.Call) and call_name(c) == fn.name for a in c.args if isinstance(a, ast.Name)}
+        looked = given | ({what[1]} if what[0] == "global" else set())
+        copies = {x.id for a in ast.walk(t) if isinstance(a, ast.Assign) and names_loaded(a.value) & looked for x in a.targets if isinstance(x, ast.Name)}
+        for c in ast.walk(t):
+            test = c.test if isinstance(c, ast.Assert) else c if isinstance(c, ast.Call) and call_name(c).startswith(("check", "assert", "annahme")) else None
+            if test is not None and names_loaded(test) & (looked | copies) and not (
+                    isinstance(c, ast.Call) and c.args and isinstance(c.args[0], ast.Call) and call_name(c.args[0]) == fn.name):
+                return True
+    return False
+
+
+def check_void_tests(unit):
+    """check_equal(remove_negatives([1, -2]), None, ...) проходит всегда: функция без return и так отдаёт None (лаба 14)."""
+    tests = test_functions(unit)
+    for fn in [n for n in unit.tree.body if isinstance(n, ast.FunctionDef) and not is_helper(n.name)]:
+        what = changes_what(unit, fn) if tests and not is_empty(fn) else None
+        asked = [c for t in tests for c in ast.walk(t) if isinstance(c, ast.Call) and call_name(c) in ASSERT_HELPERS and c.args and
+                 call_name(assertion_call(unit, c) or c) == fn.name] if what else []
+        if not asked or state_checked(unit, fn, tests, what):
+            continue
+        c = min(asked, key=lambda c: c.lineno)
+        VOID_TESTS.add(fn.name)
+        add(6, "✗", unit.file, c.lineno, f"этот тест ничего не проверяет: {fn.name} возвращает None всегда",
+            [void_words(unit, fn)[len(fn.name) + 1:].capitalize() + ":"] + ["    " + x for x in void_rows(unit, fn)],
+            "Такой тест пройдёт и у функции, которая ничего не делает.", kind="voidtest", key=f"voidtest:{fn.name}", node=c)
+
+
+def call_state(ns, fn, args, what, sandbox, unit):
+    """Что стало со списком (или с глобальной переменной) после вызова: ("ok", значение) или ("ошибка", какая)."""
+    given = list(copy.deepcopy(args))
+    r = run_code(lambda: ns[fn.name](*given), {}, sandbox, files={unit.path}, limit=20000)
+    if r["error"] or r["limit"] or r["waiting"]:
+        return ("ошибка", r["error"][0] if r["error"] else "зависла")
+    k = params_of(fn).index(what[1]) if what[0] == "param" else None
+    return ("ok", copy.deepcopy(given[k] if k is not None and k < len(given) else ns.get(what[1])))
+
+
+def list_variations(args, consts):
+    """Списки чисел для функции, которая их меняет: с числом на границе из кода, с двумя подходящими подряд."""
+    out = []
+    for i, a in enumerate(args):
+        if isinstance(a, list) and a and all(type(x) in (int, float) for x in a):
+            for c in dict.fromkeys([*consts, 0]):
+                out += [args[:i] + (v,) + args[i + 1:] for v in ([1, c], [c - 1, c - 2, c + 1])]
+    return out
+
+
+def state_rows(fn, what, args, value):
+    """Строки проверки того, что функция изменила, и чем этот вход отличается."""
+    names = params_of(fn)
+    if what[0] == "global":
+        shown = ", ".join(map(repr, args))
+        return [f"{fn.name}({shown})", f"check_equal({what[1]}, {short_repr(value, 80)}, \"случай {short_repr(args[0], 30)}\")" if args else f"check_equal({what[1]}, {value!r}, \"ещё вызов\")"], shown
+    k = names.index(what[1])
+    shown = ", ".join("data" if i == k else repr(a) for i, a in enumerate(args))
+    return [f"data = {short_repr(args[k], 80)}", f"{fn.name}({shown})", f"check_equal(data, {short_repr(value, 80)}, \"случай {short_repr(args[k], 30)}\")".replace("'", "")], shown
+
+
+VOID_TESTS = set()              # функции, чьи тесты ничего не проверяют: хвалить такие тесты («поймали все») нельзя
+
+
+# ------------------------------------------------ названия тестов
+NUMBER_NAMES = ("ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять", "одиннадцать", "двенадцать", "тринадцать",
+                "четырнадцать", "пятнадцать", "шестнадцать", "семнадцать", "восемнадцать", "девятнадцать", "двадцать")
+
+
+def test_label(call_text, args, like=""):
+    """Название для теста по его вызову. Рядом числа названы словами («один») - и это словом."""
+    if like and len(args) == 1 and type(args[0]) is int and 0 <= args[0] <= 20 and re.match(r"(?:" + "|".join(NUMBER_NAMES) + r")\b", like.strip().lower()):
+        return NUMBER_NAMES[args[0]]
+    return call_text.replace('"', "'")
+
+
+def check_test_names(unit):
+    """Пустые и одинаковые названия: по протоколу не видно, какой тест не прошёл (лаба 13, РНО3)."""
+    for t in test_functions(unit):
+        rows = [(c, assertion_call(unit, c)) for c in ast.walk(t) if isinstance(c, ast.Call) and call_name(c) in ASSERT_HELPERS and len(c.args) == 3 and
+                isinstance(c.args[2], ast.Constant) and isinstance(c.args[2].value, str)]
+        rows.sort(key=lambda x: x[0].lineno)
+        bare = [x for x in rows if not x[0].args[2].value.strip()]
+        alien = {x[0].lineno for x in alien_inputs(unit, t)}
+        bare.sort(key=lambda x: (x[0].lineno in alien, x[0].lineno))        # пример - на строке, которую удалять не придётся
+        seen, twins = {}, []
+        for c, call in rows:
+            name = c.args[2].value.strip()
+            if name and name in seen and segment(unit, seen[name][0].args[0]) != segment(unit, c.args[0]):
+                twins.append((c, call, seen[name][0]))
+            seen.setdefault(name, (c, call))
+        c, call, first = twins[0] if twins and not bare else (*bare[0], None) if bare else (None, None, None)
+        if c is None:
+            continue
+        values = known_call(unit, call) or []
+        shown = segment(unit, c.args[0]) if not isinstance(call, ast.Call) else segment(unit, call)
+        shown = shown if len(shown) <= 40 else shown.split("(")[0]
+        label = test_label(shown, values, first.args[2].value if first is not None else "")
+        line = source_line(unit.file, c.args[2].lineno)
+        new = line[:char_col(line, c.args[2].col_offset)] + f'"{label}"' + line[char_col(line, c.args[2].end_col_offset):]
+        many = len(bare)
+        if first is not None:
+            add(7, "!", unit.file, c.lineno, f"два разных теста названы одинаково: «{c.args[2].value.strip()}»",
+                [f"Такое же название в строке {first.lineno}. Если один из них не пройдёт, по протоколу не понять какой. Назови по тому, что он подаёт:"], "",
+                kind="testname", key=f"testname:{t.name}", node=c.args[2], before=line.strip(), after=new.strip())
+        else:
+            add(7, "!", unit.file, c.lineno, f"у {many} {plural(many, 'проверки', 'проверок', 'проверок')} в {t.name} пустое название",
+                ["Третьим пишут, что проверяет тест: иначе по протоколу не видно, какой не прошёл. Проще всего - сам вызов:"], "",
+                kind="testname", key=f"testname:{t.name}", node=c.args[2], before=line.strip(), after=new.strip())
+            FOUND[-1]["lines"] = sorted(x[0].lineno for x in bare)
+
+
+# ------------------------------------------------ тест подаёт то, чего функция не обещает
+ACCEPTS = {"int": (int,), "float": (int, float), "str": (str,), "list": (list,), "dict": (dict,), "tuple": (tuple,), "bool": (bool,)}
+ONLY = {"int": "целые числа", "float": "числа", "str": "текст", "list": "список", "dict": "словарь", "tuple": "кортеж", "bool": "True или False"}
+OTHER_TYPES = re.compile(r"\bне\s+(?:явля\w+\s+)?(?:цел\w+|числ\w+|строк\w+|текст\w*|спис\w+|словар\w+|кортеж\w*|int|float|str|list|dict|tuple|bool)|нецел|друг\w+\s+тип|"
+                         r"люб\w+\s+(?:тип|значен|вход)|неправильн|неверн|некорректн|дробн|вещественн|keine?\s+(?:ganze\s+)?zahl|falsch", re.I)
+
+
+def not_by_signature(unit, fn, values):
+    """Первый аргумент не того типа, что в заголовке или в «Сигнатуре»: (параметр, тип, значение). Спецификация говорит и о других типах - None."""
+    if OTHER_TYPES.search(ast.get_docstring(fn) or "") or any(i.get("rule") and i["call"].startswith(fn.name + "(") for i in (sheet_task(unit) or {}).get("calls") or []):
+        return None
+    for p, t, v in zip(params_of(fn), declared_types(unit.file, fn)[0], values):
+        if t in ACCEPTS and (not isinstance(v, ACCEPTS[t]) or isinstance(v, bool) and t != "bool"):
+            return p, t, v
+    return None
+
+
+def alien_inputs(unit, t):
+    """Строки теста с таким входом: [(строка проверки, функция, (параметр, тип, значение), ждёт ли тест None)]."""
+    out = []
+    for c in ast.walk(t):
+        call = assertion_call(unit, c) if isinstance(c, ast.Call) and call_name(c) in ASSERT_HELPERS and len(c.args) >= 2 else None
+        fn = unit.funcs.get(call_name(call)) if call is not None else None
+        values = known_call(unit, call) if fn is not None else None
+        bad = not_by_signature(unit, fn, values) if values else None
+        if bad:
+            out.append((c, call, fn, bad, isinstance(c.args[1], ast.Constant) and c.args[1].value is None))
+    return sorted(out, key=lambda x: x[0].lineno)
+
+
+def alien_words(bad):
+    return f"{bad[2]!r}" + (" - не целое число" if bad[1] == "int" and isinstance(bad[2], float) else "")
+
+
+def test_own_fault(unit, t, etype, line):
+    """Тест упал, потому что сам подал не то: age_difference("двадцать", 10) при сигнатуре int, int (лаба 13). Виноват тест, а не код. True - сказано."""
+    at = CRASH_AT.get(t.name, 0)
+    given = (sheet_task(unit) or {}).get("given") or {}
+    rows = alien_inputs(unit, t)
+    hit = next((x for x in rows if at in (x[0].lineno, x[1].lineno) and (not x[4] or x[2].name in given)), None)
+    if hit is None:
+        return False
+    c, call, fn, (p, kind, v), none = hit
+    more = [x for x in rows if x is not hit and (not x[4] or x[2].name in given)]
+    fix = [f"В сигнатуре {p}: {kind}. Что вернуть на другой вход, спецификация не обещает, поэтому правильного ответа у этого теста нет. "
+           f"Функцию не трогай, а эту строку удали."]
+    if more:
+        fix.append(f"По той же причине удали {plural(len(more), 'строку', 'строки', 'строки')} " + ", ".join(f"{x[0].lineno} ({alien_words(x[3])})" for x in more[:4]) + ".")
+    FOUND[:] = [f for f in FOUND if not (f["kind"] == "cellrun" and f["file"] == unit.file and f["line"] == line)]       # то же падение, но с советом менять код
+    add(2, "✗", unit.file, c.lineno, f"тест подаёт {v!r}, а {fn.name} принимает только {ONLY[kind]}", fix,
+        f"На таком входе функция падает ({etype}), и остальные проверки теста не выполняются.", kind="testcrash", key=f"testcrash:{t.name}", node=call)
+    return True
+
+
+def check_alien_tests(unit):
+    """То же, но без падения: age_difference(10.5, 10) - по сигнатуре целые числа."""
+    for t in test_functions(unit):
+        rows = [x for x in alien_inputs(unit, t) if not x[4]]
+        if not rows or any(f["kind"] == "testcrash" and f["key"] == f"testcrash:{t.name}" for f in FOUND):
+            continue
+        c, call, fn, bad, _ = rows[0]
+        add(6, "!", unit.file, c.lineno, f"тест подаёт {alien_words(bad)}, а {fn.name} принимает только {ONLY[bad[1]]}",
+            [f"В сигнатуре {bad[0]}: {bad[1]}, про другие входы в спецификации ничего нет, поэтому и ответ в тесте ты придумал сам. Удали эту проверку или подай {ONLY[bad[1]]}."],
+            "Тест проверяет только то, что обещает спецификация.", kind="testtype", key=f"testtype:{t.name}", node=call)
+
+
+# ------------------------------------------------ спецификация: оборванный текст и регистр букв
+def open_bracket(text):
+    """Скобка, которая открыта и не закрыта, или "". Скобки в кавычках не считаются."""
+    stack, quote = [], None
+    for ch in text:
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "([{":
+            stack.append(ch)
+        elif ch in ")]}" and stack:
+            stack.pop()
+    return stack[0] if stack else ""
+
+
+def check_spec_brackets(unit):
+    """«Предусловие: students = {1001: {"name": ..., "points": 45},» - пример словаря оборван на середине (РНО3, задача 5)."""
+    for fn in [n for n in functions_in(unit.tree) if ast.get_docstring(n) and not is_helper(n.name)]:
+        for field in ("result", "pre", "side"):
+            rows = spec_rows(unit.file, fn, field)
+            text = " ".join(x for _, x in rows)
+            ch = open_bracket(text)
+            if not ch or parse_spec(ast.get_docstring(fn)).get("style") == "numpy":
+                continue
+            label = LABELS[spec_style(unit)][field]
+            line = source_line(unit.file, rows[0][0]).strip()
+            name = next((p for p in params_of(fn) if re.search(rf"\b{p}\b", text) and guess_param_type(fn, p) == "dict"), None)
+            keys = list(dict.fromkeys(re.findall(r"[\"'](\w+)[\"']\s*:", text)))
+            ready = f"{label}: {name} - словарь: номер -> запись с " + " и ".join(f'"{k}"' for k in keys) if field == "pre" and name and ch == "{" and 0 < len(keys) < 4 else None
+            add(6, "!", unit.file, rows[0][0], f"«{label}» у {fn.name} обрывается: скобка {ch} открыта, а закрывающей нет",
+                ["Пример на полслова ничего не обещает. Скажи словами, что в нём лежит:"] if ready and len(rows) == 1 else
+                ["Допиши текст до конца или скажи то же словами, без примера."] + (["    " + ready] if ready else []), "", kind="speccut", key=f"speccut:{fn.name}:{field}",
+                before=line if ready and len(rows) == 1 else None, after=ready if ready and len(rows) == 1 else None)
+
+
+CASE_SAID = re.compile(r"регистр|больш\w+\s+и\s+мал\w+|больш\w+\s+и\s+маленьк\w+|маленьк\w+\s+и\s+больш\w+|больш\w+\s+или\s+маленьк\w+|строчн|заглавн|прописн|groß", re.I)
+
+
+def check_case_unsaid(unit):
+    """books_of сравнивает author.lower() == name.lower(), а в спецификации об этом ни слова (лаба 11)."""
+    def lowered(n):
+        return isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("lower", "upper", "casefold") or \
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "strip" and lowered(n.func.value)
+    for fn in [n for n in unit.tree.body if isinstance(n, ast.FunctionDef) and ast.get_docstring(n) and not is_helper(n.name)]:
+        ready = {t.id for a in own_statements(fn) if isinstance(a, ast.Assign) and lowered(a.value) for t in a.targets if isinstance(t, ast.Name)}
+        node = next((n for n in sorted((n for n in own_statements(fn) if isinstance(n, ast.Compare) and len(n.ops) == 1), key=lambda n: n.lineno)
+                     if isinstance(n.ops[0], (ast.Eq, ast.NotEq)) and all(lowered(x) or isinstance(x, ast.Name) and x.id in ready for x in (n.left, n.comparators[0]))), None)
+        rows = spec_rows(unit.file, fn, "result")
+        if node is None or not rows or CASE_SAID.search(ast.get_docstring(fn)) or sheet_spec_fixed(unit, fn):
+            continue
+        label = LABELS[spec_style(unit)]["result"]
+        n, _ = rows[-1]
+        add(6, "!", unit.file, rows[0][0], f"{fn.name} не различает большие и маленькие буквы, а в «{label}» об этом нет",
+            [f"Строка {node.lineno} сравнивает тексты после lower(), это часть ответа. Допиши:", "    большие и маленькие буквы не различаются"],
+            "Полная спецификация говорит всё, что делает код.", kind="speccase", key=f"speccase:{fn.name}")
+
+
+# ------------------------------------------------ «Результат» без чисел, хотя код выбирает между ними
+def chosen_answers(fn):
+    """price = 0 / 6 / 12 в ветках if, а в конце return price: [(узел, значение)]. Иначе []."""
+    rets = [r for r in own_statements(fn) if isinstance(r, ast.Return) and r.value is not None and not returns_plain_none(r)]
+    if len(rets) != 1 or not isinstance(rets[0].value, ast.Name):
+        return []
+    name, out = rets[0].value.id, []
+    for a in sorted((a for a in own_statements(fn) if isinstance(a, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in a.targets)), key=lambda a: a.lineno):
+        if isinstance(a.value, ast.Constant) and type(a.value.value) in (int, float, str) and a.value.value != "":
+            out.append((a, a.value.value))
+    return out if len({repr(v) for _, v in out}) > 1 else []
+
+
+def check_result_choice(unit):
+    """«Результат: цена билета (все условия)», а код выбирает между 0, 6 и 12: по спецификации не узнать, когда что (лаба 13)."""
+    for fn in [n for n in unit.tree.body if isinstance(n, ast.FunctionDef) and ast.get_docstring(n) and not is_helper(n.name)]:
+        made, rows = chosen_answers(fn), spec_rows(unit.file, fn, "result")
+        text = " ".join(x for _, x in rows)
+        if not made or not text or sheet_spec_fixed(unit, fn) or any(value_said(v, text) for _, v in made):
+            continue
+        name = made[0][0].targets[0].id
+        in_if = [(a, v, unit.parent.get(a)) for a, v in made if isinstance(unit.parent.get(a), ast.If)]
+        if len(in_if) < 1:
+            continue                            # count = 0 и дальше счёт: это начальное значение, а не ответ
+        a, v, up = in_if[0]
+        words = cond_words(up.test, params_of(fn)) if a in up.body else None
+        label = LABELS[spec_style(unit)]["result"]
+        later = next((x for x in own_statements(fn) if isinstance(x, (ast.Assign, ast.AugAssign)) and x.lineno > made[-1][0].lineno and name in names_loaded(x) | (
+            {x.target.id} if isinstance(x, ast.AugAssign) and isinstance(x.target, ast.Name) else set())), None)
+        gate = unit.parent.get(later) if later is not None else None
+        extra = f" И скажи, что меняет {segment(unit, gate.test)} (строка {gate.lineno})." if isinstance(gate, ast.If) and isinstance(gate.test, ast.Name) else ""
+        values = list(dict.fromkeys(shown_answer(v) for _, v in made))
+        add(6, "!", unit.file, rows[0][0], f"в «{label}» не сказано, когда какой ответ: код выбирает между {word_list(values)}",
+            [f"Пройди по if и допиши условие к каждому числу, например:", f"    {shown_answer(v)}, если {' '.join(words) if words else '...'}; {values[1] if len(values) > 1 else '...'}, если ..."] +
+            ([extra.strip()] if extra else []), "По такой спецификации не узнать, что функция ответит на твой вход.", kind="specreturn", key=f"specreturn:{fn.name}:choice")
+
+
+# ------------------------------------------------ требование листа, которое видно на вызовах
+def said_tested(unit, fn, values):
+    return any(v == values for _, v, _, _ in test_answers(unit, fn))
+
+
+def test_first(unit, task, fn, text, want, r):
+    """Лист велит работать через тесты, а теста на этот вход нет: сначала тест, потом код. Строки подсказки или []."""
+    tests = test_functions(unit)
+    if not tests or not task.get("tested") or fn.name not in task["tested"]:
+        return []
+    label = r.get("label") or ""
+    if r.get("after"):                          # проверяют не ответ, а то, что изменилось
+        what = changes_what(unit, fn) or (("global", text) if r.get("of") else ("param", text))
+        if state_checked(unit, fn, tests, what):
+            return []
+        rows = [f"{text} = {short_repr(r['was'])}"] if r.get("was") is not None else []
+        return ["Проверь это тестом:"] + ["    " + x for x in rows + [r["after"], f"check_equal({text}, {want}, \"{label}\")"]]
+    if not label or not r.get("argv") or said_tested(unit, fn, r["argv"]):
+        return []
+    return ["Теста на такой вход у тебя нет. Сначала добавь его - он не пройдёт:", "    " + test_check_line(unit, text, shown_answer(ast.literal_eval(want)), label), "Потом исправь код."]
+
+
+CASE_WORDS = {"capitalize": "capitalize() делает первую букву большой, а остальные маленькими", "upper": "upper() делает буквы большими", "lower": "lower() делает буквы маленькими"}
+
+
+def said_cases(fn, res):
+    """Вызовы листа для этой функции: [(текст, значения, ответ, верно ли сейчас)]."""
+    return [(text, r["argv"], ast.literal_eval(want), good) for text, f, want, r, good, direct in res if f is fn and direct and r.get("argv")]
+
+
+def line_with(unit, fn, line_no, new):
+    """Строки функции, в которых строка line_no заменена на new (одну или несколько)."""
+    rows, k = fn_rows(unit, fn), line_no - fn.lineno
+    return rows[:k] + (new if isinstance(new, list) else [new]) + rows[k + 1:]
+
+
+def proven(unit, sandbox, fn, rows, cases, k):
+    """2 - с этой правкой верны все вызовы листа, 1 - верен вызов k и ничего не сломалось, 0 - не помогло."""
+    got = fn_variant(unit, sandbox, fn, rows, [(a, b, c, 0) for a, b, c, _ in cases])
+    if not got or not got[k] or not all(got[i] for i, x in enumerate(cases) if x[3]):
+        return 0
+    return 2 if all(got) else 1
+
+
+def case_fix(unit, sandbox, fn, res, first):
+    """Ответ отличается только большими и маленькими буквами: какой кусок кода обернуть в capitalize(), upper() или lower(). Правка проверена на всех вызовах листа."""
+    cases = said_cases(fn, res)
+    k = next((i for i, x in enumerate(cases) if x[0] == first[0]), None)
+    if k is None:
+        return None
+    e = next((e for e in first[1].get("calls", []) if e["name"] == fn.name and e["depth"] == 0 and e["done"]), None)
+    at = e["line"] if e else 0
+    nodes = [n for n in own_statements(fn) if isinstance(n, (ast.Name, ast.Subscript, ast.Call)) and n.lineno == n.end_lineno and isinstance(getattr(n, "ctx", ast.Load()), ast.Load)]
+    nodes = [n for n in nodes if not (isinstance(unit.parent.get(n), ast.Call) and unit.parent[n].func is n) and not isinstance(unit.parent.get(n), ast.Attribute)]
+    nodes.sort(key=lambda n: (n.lineno != at, abs(n.lineno - at), n.col_offset, -(n.end_col_offset - n.col_offset)))
+    best = None
+    for n in nodes[:14]:
+        line = source_line(unit.file, n.lineno)
+        a, b = char_col(line, n.col_offset), char_col(line, n.end_col_offset)
+        base = n.func.value if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in (*CASE_WORDS, "title") and not n.args else None
+        for how in CASE_WORDS:                  # words[0].upper(): другой метод вместо этого, а не после него
+            new = line[:a] + (segment(unit, base) if base is not None else line[a:b]) + f".{how}()" + line[b:]
+            done = proven(unit, sandbox, fn, line_with(unit, fn, n.lineno, new), cases, k)
+            made = {"line": n.lineno, "before": line.strip(), "after": new.strip(), "node": n, "said": CASE_WORDS[how]}
+            if done == 2:
+                return made
+            best = best or (made if done else None)
+    return best
+
+
+def split_fix(unit, sandbox, fn, res, first):
+    """split(" ") режет по каждому пробелу: между двумя пробелами получается пустое слово. split() без аргумента убирает их сам."""
+    cases = said_cases(fn, res)
+    k = next((i for i, x in enumerate(cases) if x[0] == first[0]), None)
+    for c in own_statements(fn) if k is not None else ():
+        if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "split" and len(c.args) == 1 and isinstance(c.args[0], ast.Constant) and \
+                c.args[0].value == " " and c.lineno == c.end_lineno:
+            line = source_line(unit.file, c.lineno)
+            new = line[:char_col(line, c.args[0].col_offset)] + line[char_col(line, c.args[0].end_col_offset):]
+            if proven(unit, sandbox, fn, line_with(unit, fn, c.lineno, new), cases, k):
+                return {"line": c.lineno, "before": line.strip(), "after": new.strip(), "node": c, "said": "split(\" \") режет по каждому пробелу, и между лишними пробелами выходят "
+                        "пустые слова. split() без аргумента убирает их сам"}
+    return None
+
+
+def words_guard(unit, sandbox, fn, res, first):
+    """Строка не из стольких слов, сколько нужно: short_name(""), parse_sides("3 4"). Проверка нужна не самой строке, а списку после split()."""
+    cases = said_cases(fn, res)
+    k = next((i for i, x in enumerate(cases) if x[0] == first[0]), None)
+    cut = next((a for a in own_statements(fn) if isinstance(a, ast.Assign) and len(a.targets) == 1 and isinstance(a.targets[0], ast.Name) and isinstance(a.value, ast.Call) and
+                isinstance(a.value.func, ast.Attribute) and a.value.func.attr == "split" and isinstance(a.value.func.value, ast.Name) and a.value.func.value.id in params_of(fn) and
+                a in fn.body), None)
+    if k is None or cut is None or cases[k][2] is not None or len(params_of(fn)) != 1:
+        return None
+    try:
+        sep = [ast.literal_eval(x) for x in cut.value.args]
+        sizes = [(len(v[0].split(*sep)), want is not None) for _, v, want, _ in cases]
+    except (ValueError, AttributeError, TypeError, SyntaxError):
+        return None
+    good, bad = {n for n, ok in sizes if ok}, {n for n, ok in sizes if not ok}
+    if not good or sizes[k][0] in good:
+        return None
+    name, pad = cut.targets[0].id, " " * cut.col_offset
+    test = f"len({name}) != {min(good)}" if len(good) == 1 else " or ".join(
+        ([f"len({name}) == 0"] if 0 in bad and 0 not in good else []) + ([f"len({name}) > {max(good)}"] if max(bad) > max(good) else []))
+    if not test:
+        return None
+    old = next((g for g in none_guards(fn) if g.lineno > cut.lineno and any(isinstance(c, ast.Call) and call_name(c) == "len" and names_loaded(c) & {name} for c in ast.walk(g.test)) and
+                g.test.lineno == g.test.end_lineno), None)
+    if old is not None:
+        line = source_line(unit.file, old.lineno)
+        new = line[:char_col(line, old.test.col_offset)] + test + line[char_col(line, old.test.end_col_offset):]
+        if new != line and proven(unit, sandbox, fn, line_with(unit, fn, old.lineno, new), cases, k):
+            return {"line": old.lineno, "before": line.strip(), "after": new.strip(), "node": old.test, "said": "Проверка есть, но этот случай она пропускает"}
+        return None
+    if proven(unit, sandbox, fn, line_with(unit, fn, cut.lineno, [source_line(unit.file, cut.lineno), f"{pad}if {test}:", f"{pad}    return None"]), cases, k):
+        return {"line": cut.lineno, "before": None, "after": None, "node": cut, "rows": [f"{pad}if {test}:", f"{pad}    return None"], "said": f"Сразу под этой строкой проверь, сколько "
+                f"{'слов' if not sep else 'частей'} вышло"}
+    return None
+
+
+def floor_fix(unit, sandbox, fn, res, first):
+    """round(total / 10) округляет и вверх, а нужны полные десятки: total // 10."""
+    cases = said_cases(fn, res)
+    k = next((i for i, x in enumerate(cases) if x[0] == first[0]), None)
+    for c in own_statements(fn) if k is not None else ():
+        if isinstance(c, ast.Call) and call_name(c) == "round" and len(c.args) == 1 and isinstance(c.args[0], ast.BinOp) and isinstance(c.args[0].op, ast.Div) and c.lineno == c.end_lineno:
+            line, x = source_line(unit.file, c.lineno), c.args[0]
+            new = line[:char_col(line, c.col_offset)] + f"int({segment(unit, x.left)} // {segment(unit, x.right)})" + line[char_col(line, c.end_col_offset):]
+            if proven(unit, sandbox, fn, line_with(unit, fn, c.lineno, new), cases, k):
+                return {"line": c.lineno, "before": line.strip(), "after": new.strip(), "node": c, "said": "round округляет и вверх, а здесь нужны только полные части. Их считает целое деление //"}
+    return None
+
+
+def remover(fn, xs):
+    """numbers.remove(x), numbers.pop(i) или del numbers[i] в функции."""
+    for n in own_statements(fn):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("remove", "pop") and isinstance(n.func.value, ast.Name) and n.func.value.id == xs or \
+                isinstance(n, ast.Delete) and any(isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == xs for t in n.targets):
+            return n
+    return None
+
+
+def copy_loop(xs):
+    return [f"    for x in {xs}.copy():", "        if ...:", f"            {xs}.remove(x)"]
+
+
+def list_after(unit, sandbox, fn, r, res):
+    """Функция должна удалить лишнее из самого списка, а вышло не то: (строка, что не так, шаги, было, стало, узел) или None."""
+    xs = next(iter(params_of(fn)), None)
+    if xs is None:
+        return None
+    loops = [n for n in own_statements(fn) if isinstance(n, ast.For) and n.lineno == n.iter.end_lineno]
+    same = next((n for n in loops if isinstance(n.iter, ast.Name) and n.iter.id == xs and isinstance(n.target, ast.Name)), None)
+    if same is not None and remover(fn, xs) is not None:
+        line = source_line(unit.file, same.lineno)
+        new = line[:char_col(line, same.iter.col_offset)] + f"{xs}.copy()" + line[char_col(line, same.iter.end_col_offset):]
+        return (same.lineno, f"цикл идёт по {xs} и сам же из него удаляет: следующий элемент он пропускает",
+                [f"После удаления все сдвигаются на одно место влево, а цикл уже шагнул дальше. Поэтому из двух отрицательных подряд второе остаётся. Иди по копии, а удаляй из {xs}:"],
+                line.strip(), new.strip(), same.iter)
+    ranged = next((n for n in loops if isinstance(n.iter, ast.Call) and call_name(n.iter) == "range" and xs in names_loaded(n.iter)), None)
+    if ranged is not None and remover(fn, xs) is not None:
+        return (ranged.lineno, f"{xs} становится короче, а номера в range({unparse(ranged.iter.args[-1])}) посчитаны заранее",
+                ["После удаления элементы сдвигаются: один пропускается, а в конце номер выходит за список. Проще идти по копии и удалять по значению:"] + copy_loop(xs), None, None, ranged.iter)
+    fresh = next((n for n in own_statements(fn) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == xs for t in n.targets)), None)
+    if fresh is not None:
+        return (fresh.lineno, f"{xs} = ... не меняет список, который передали", [f"Эта строка даёт имени {xs} другой список, а тот, что передали в функцию, остаётся прежним. Удаляй из него самого, "
+                "а идти удобно по копии:"] + copy_loop(xs), None, None, fresh.targets[0])
+    return None
+
+
+def global_after(unit, sandbox, fn, text, want, r, calls):
+    """В глобальной переменной после вызова не то число: (шаги, готовая правка знака или None)."""
+    if r["error"]:
+        return [f"{fn.name} в неё ничего не записала. В начале функции напиши global {text}, а в конце положи в неё ответ."], None
+    got, right = r["value"], ast.literal_eval(want)
+    if not any(isinstance(g, ast.Global) and text in g.names for g in own_statements(fn)):
+        return [f"Без строки global {text} функция записывает ответ в свою переменную, а не в общую. Первой строкой функции, сразу под спецификацией, поставь:", f"    global {text}"], None
+    if not any(isinstance(n, (ast.For, ast.While, ast.comprehension)) for n in own_statements(fn)) and not any(
+            isinstance(n, ast.Call) and call_name(n) in ("sum", "len", "filter", "map") for n in own_statements(fn)):
+        xs = next(iter(params_of(fn)), "список")
+        return [f"Пока {fn.name} ничего не считает: в ней нет цикла. Пройди по списку (for x in {xs}) и за каждое подходящее число прибавляй к {text} единицу."], None
+    grows = any(isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name) and n.target.id == text for n in own_statements(fn))
+    if type(got) is int and type(right) is int and got > right and grows and not any(
+            isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == text for t in n.targets) for n in own_statements(fn)):
+        return [f"{fn.name} прибавляет к тому, что осталось от прошлого вызова. Перед циклом, сразу после global, начни счёт заново:", f"    {text} = 0"], None
+    return [], sign_fix(unit, sandbox, fn, calls)
+
+
+def should_store(unit, fn, r, res):
+    """Лист просит записать ответ в переменную или изменить список, а функция возвращает его: (строка, шаги, было, стало) или None."""
+    rets = [x for x in own_statements(fn) if isinstance(x, ast.Return) and x.value is not None and not returns_plain_none(x)]
+    if not rets:
+        return None
+    ret = max(rets, key=lambda x: x.lineno)
+    g = next((x["of"] and text for text, f, _, x, _, _ in res if f is fn and x.get("of")), None)
+    line = source_line(unit.file, ret.lineno).strip()
+    if g:
+        said = any(isinstance(n, ast.Global) and g in n.names for n in own_statements(fn))
+        steps = [f"Ответ надо записать в {g}, а не вернуть:"] if said else \
+            ["Первой строкой функции, сразу под спецификацией, поставь:", f"    global {g}", f"А вместо return запиши ответ в {g}:"]
+        return ret, steps, line, f"{g} = {segment(unit, ret.value)}"
+    xs = next(iter(params_of(fn)), None)
+    if xs and remover(fn, xs) is None:
+        return ret, [f"По листу меняется сам список {xs}, а новый не нужен. Удаляй из {xs}, а идти удобно по его копии:"] + copy_loop(xs) + ["return в конце убери."], None, None
+    return ret, [f"{fn.name} уже изменила сам список, возвращать его не нужно: строку {ret.lineno} удали."], None, None
+
+
+def explain_said(unit, sandbox, task, fn, text, want, r, res):
+    """Вызов не по требованию листа: одна находка с причиной. True - сказано; False - дальше обычная сверка «по листу / у тебя»."""
+    key, why = f"sheetcall:{unit.cell}:{fn.name}", r["said"] if r["said"].endswith(".") else r["said"] + "."
+    first, calls, right = test_first(unit, task, fn, text, want, r), task.get("calls") or [], ast.literal_eval(want)
+    void = not r["label"] and right is None     # вызов функции, которая по листу ничего не возвращает
+    spot = text_span(unit.file, fn.lineno, fn.name)
+
+    def tell(line, title, fix, **more):
+        add(2, "✗", unit.file, line, title, fix, why, kind="sheetcall", key=key, **more)
+        return True
+    if r["of"]:
+        steps, sign = global_after(unit, sandbox, fn, text, want, r, calls)
+        title = f"после {r['after']} в {text} должно быть {want}, а " + ("такой переменной нет" if r["error"] else f"там {short_repr(r['value'], 30)}")
+        if sign:
+            left, right_side, old, new, line, fixed = sign
+            return tell(right_side.lineno, title, first + [f"Дело в знаке: {old} считает и случай, когда {segment(unit, left)} и {segment(unit, right_side)} равны. Нужен {new}:"
+                                                          if old in ("<=", ">=") else f"Дело в знаке: {old} пропускает случай, когда {segment(unit, left)} и {segment(unit, right_side)} равны. Нужен {new}:"],
+                        before=line.strip(), after=fixed.strip())
+        return tell(fn.lineno, title, (steps or [f"Проверь, что {fn.name} считает и когда записывает ответ в {text}."]) + first, span=spot)
+    if void and (r["error"] or r["value"] is not None) and not r["limit"]:
+        made = list_after(unit, sandbox, fn, r, res) if r["error"] else None
+        if made:
+            return tell(made[0], made[1], made[2], node=made[5], before=made[3], after=made[4])
+        back = should_store(unit, fn, r, res) if not r["error"] else None
+        if back:
+            FOUND[:] = [f for f in FOUND if not (f["kind"] == "sigret" and f["file"] == unit.file and f["key"] == f"sigret:{fn.name}")]      # «результат None, а функция возвращает» - то же самое
+            return tell(back[0].lineno, f"{fn.name} возвращает ответ, а по листу она ничего не возвращает", back[1], node=back[0], before=back[2], after=back[3])
+        return False
+    if r["after"] and not r["error"]:           # список после вызова не тот
+        was = r.get("was")
+        made = list_after(unit, sandbox, fn, r, res) if isinstance(was, list) and isinstance(right, list) and len(right) < len(was) else None
+        if made:
+            return tell(made[0], made[1], made[2] + first, node=made[5], before=made[3], after=made[4])
+        return False
+    if r["limit"]:
+        return False
+    same_text = isinstance(right, str) and isinstance(r["value"], str) and not r["error"] and r["value"].lower() == right.lower()
+    made = case_fix(unit, sandbox, fn, res, (text, r)) if same_text else split_fix(unit, sandbox, fn, res, (text, r)) or words_guard(unit, sandbox, fn, res, (text, r)) or \
+        floor_fix(unit, sandbox, fn, res, (text, r))
+    if made is None and same_text:              # одной правкой не обойтись: и фамилия, и первые буквы
+        return tell(fn.lineno, f"{text}: по листу {shown_answer(right)}, а у тебя {shown_answer(r['value'])}", first[:-1] + [("Потом исправь код. " if first else "") +
+                    "Отличаются только большие и маленькие буквы, и не в одном месте. capitalize() делает первую букву большой, а остальные маленькими, upper() - все буквы большими."], span=spot)
+    if made is None:
+        return False
+    got = f"{fn.name} падает" if r["error"] else f"у тебя {shown_answer(r['value'])}"
+    return tell(made["line"], f"{text}: по листу {shown_answer(right)}, а {got}", first[:-1] + [("Потом исправь код. " if first else "") + f"{made['said']}:"] +
+                ["    " + x for x in made.get("rows", [])], node=made["node"], before=made["before"], after=made["after"])
+
+
+def free_call(unit, sandbox, task):
+    """Функция с параметрами, которые он выбрал сам (лаба 13, ticket_price): (функция, типы её параметров, имена, готовый запуск) или None. Годится, если в ней ровно те
+    типы, что нужны; порядок любой."""
+    free = task.get("free")
+    fn = unit.funcs.get(free["func"]) if free else None
+    if fn is None or is_empty(fn):
+        return None
+    types = declared_types(unit.file, fn)[0]
+    if sorted(map(str, types)) != sorted(free["types"]) or len(set(free["types"])) != len(types):
+        return None
+    ns, _ = fresh_namespace(unit, sandbox)
+    if ns is None or fn.name not in ns:
+        return None
+
+    def ask(args):
+        given = [args[free["types"].index(t)] for t in types]
+        return given, run_code(lambda: ns[fn.name](*given), ns, sandbox, files={unit.path}, limit=20000)
+    return fn, types, ask
+
+
+def said_wrong(unit, sandbox):
+    """Функции, которые не выполняют требований листа: силу их тестов подменами мерить рано."""
+    task = sheet_task(unit)
+    if task is None or unit.classes:
+        return set()
+    calls = [c for c in task.get("calls") or [] if "do" in c or c.get("said")]
+    out = {fn.name for _, fn, _, _, good, _ in run_sheet_calls(unit, sandbox, calls) or [] if not good} if any(c.get("said") for c in calls) else set()
+    made = free_call(unit, sandbox, task)
+    if made and any(not same_answer(made[2](args)[1]["value"], want) for args, want in task["free"]["cases"]):
+        out.add(made[0].name)
+    return out
+
+
+def check_free_params(unit, sandbox, task):
+    """Ответы функции со своими параметрами - по правилам листа."""
+    made = free_call(unit, sandbox, task)
+    if made is None or in_cell_errors(unit, ("notests", "note", "noprogram", "specreturn", "specnone", "cover")):
+        return
+    (fn, types, ask), free = made, task["free"]
+    for args, want in free["cases"]:
+        given, r = ask(args)
+        if r["error"] or r["limit"] or r["waiting"] or same_answer(r["value"], want):
+            continue
+
+        def call_of(values):
+            return f"{fn.name}({', '.join(repr(values[free['types'].index(x)]) for x in types)})"
+        call, flag = call_of(args), params_of(fn)[types.index("bool")]
+        test = [] if said_tested(unit, fn, given) or not test_functions(unit) else ["Теста на такой вход у тебя нет. Сначала добавь его:", "    " + test_check_line(unit, call, repr(want), call)]
+        plain = all(same_answer(ask(a)[1]["value"], w) for a, w in free["cases"] if not a[free["types"].index("bool")])
+        sign = None if plain else sign_fix(unit, sandbox, fn, [{"call": call_of(a), "want": repr(w)} for a, w in free["cases"]])
+        drop_symptoms(unit, fn)
+        FOUND[:] = [f for f in FOUND if not (f["kind"] == "unusedparam" and f["file"] == unit.file and fn.lineno <= f["line"] <= fn.end_lineno)]
+        fix = f"Без скидки все цены верные. Когда {flag} равно True, цену надо поделить пополам." if plain else \
+            f"Дело в границе: {segment(unit, sign[0])} {sign[2]} {segment(unit, sign[1])}. С {sign[3]} все цены сходятся с листом:" if sign else \
+            "Сравни условия if с правилами листа: на какой границе они расходятся?"
+        add(2, "✗", unit.file, sign[1].lineno if sign else fn.lineno, f"{call}: по листу {want}, а у тебя {short_repr(r['value'], 30)}", test + [fix], free["said"], kind="sheetcall",
+            key=f"sheetcall:{unit.cell}:{fn.name}", span=None if sign else text_span(unit.file, fn.lineno, fn.name), before=sign[4].strip() if sign else None, after=sign[5].strip() if sign else None)
+        return
 # ============================================================== файл с наполовину готовыми функциями: нет кода, нет тестов или нет спецификации (СР3, формат PL4)
 DOTS = re.compile(r"^\s*(?:\.{2,}|…)?\s*[.;]?\s*$")          # «Результат: ...» - пункт в заготовке ещё не написан
 CASES = {"Результат": ("Результата", "Результате")}           # «возьми из «Результата»», «в «Результате» три границы»
 TEST_SYMPTOMS = {"testfail", "testcrash", "testfloat", "testhang", "cellrun", "runtime", "example"}
 
 
-HALF_NEXT = {}                  # ячейка -> первый шаг: задача ещё не начата (это не ошибка)
+HALF_NEXT = {}                  # ячейка -> первый шаг: задача (или её вторая часть) ещё не начата (это не ошибка)
+HALF_STATE = {}                 # ячейка -> [(часть, знак)]: в задаче две части, за каждую свой балл (СР3-2)
+PART_WORDS = {"code": ("код", "кода ещё нет", "код верный"), "tests": ("тесты", "тестов ещё нет", "тесты верные"),
+              "spec": ("спецификация", "спецификация не дописана", "спецификация верная")}
 HALF_WORK = {"code": "написать код по спецификации", "tests": "написать тесты по спецификации", "spec": "дописать спецификацию по коду"}
+BOTH_WORK = {"code": "написать код, потом тесты", "spec": "дописать спецификацию, потом тесты"}
 
 
 def half_task(unit):
@@ -14585,34 +16029,55 @@ def loose_checks(unit, fn):
             any(isinstance(a, ast.Call) and call_name(a) == fn.name for a in st.value.args)]
 
 
+def two_parts(half):
+    """Две части задачи по порядку: ["code", "tests"] или ["spec", "tests"]; у задач СР3-1 часть одна - []."""
+    return [half["kind"], half["then"]] if half and half.get("then") else []
+
+
+def part_left(unit, fn, test, part):
+    """К этой части он ещё не приступал."""
+    if part == "code":
+        return is_empty(fn)
+    if part == "tests":
+        return test is not None and not test_statements(test) and not loose_checks(unit, fn)
+    result = spec_words(unit, fn)[0]["result"]
+    return result is not None and DOTS.match(result) is not None
+
+
+def part_step(unit, fn, test, part):
+    """Первый шаг в этой части: (строка, название, шаги)."""
+    if part == "code":
+        last = fn.body[-1]
+        return last.lineno, f"{fn.name} ещё не написана: внутри только {'return' if isinstance(last, ast.Return) else 'pass'}", [
+            "Спецификация готова, пиши код по ней вместо pass. Каждая строка «Результата» - это свой return. Начни с None: сначала "
+            "проверь неправильный вход, потом пиши остальные ответы."]
+    if part == "tests":
+        params = ", ".join("..." for _ in params_of(fn))
+        return test.lineno, f"в {test.name} ещё нет ни одной проверки", [
+            "Вместо pass пиши проверки, по одной в строке. Вход выбираешь ты, ожидаемый ответ берёшь из «Результата», третьим идёт название:",
+            "    " + test_check_line(unit, f"{fn.name}({params})", "...", "...", params)]
+    _, names = spec_words(unit, fn)
+    n = len([r for r in own_statements(fn) if isinstance(r, ast.Return)])
+    return field_row(unit, fn, "result"), f"«{names['result']}» ещё не написан", [
+        f"Вместо ... напиши, что функция возвращает и когда. В коде {n} return - значит, и случаев {n}. К каждому допиши, при каких "
+        f"{' и '.join(params_of(fn))} он бывает."]
+
+
 def half_start(unit):
     """Задача ещё не начата: одна находка - первый шаг, без «ошибок» в том, чего он не писал. True - сказано."""
     half = half_task(unit)
     fn, test = half_parts(unit, half) if half else (None, None)
     if fn is None or given_touched(unit) or any(in_cell(unit, f) and f["level"] == 1 for f in FOUND):
         return False
-    if half["kind"] == "code" and is_empty(fn):
-        last = fn.body[-1]
-        first_step(unit, last.lineno, f"{fn.name} ещё не написана: внутри только {'return' if isinstance(last, ast.Return) else 'pass'}",
-                  ["Спецификация готова, пиши код по ней вместо pass. Каждая строка «Результата» - это свой return. Начни с None: сначала "
-                   "проверь неправильный вход, потом пиши остальные ответы."])
-        return True
-    if half["kind"] == "tests" and test is not None and not test_statements(test) and not loose_checks(unit, fn):
-        params = ", ".join("..." for _ in params_of(fn))
-        first_step(unit, test.lineno, f"в {test.name} ещё нет ни одной проверки",
-                  ["Вместо pass пиши проверки, по одной в строке. Вход выбираешь ты, ожидаемый ответ берёшь из «Результата», третьим идёт название:",
-                   "    " + test_check_line(unit, f"{fn.name}({params})", "...", "...", params)])
-        return True
-    if half["kind"] == "spec":
-        spec, names = spec_words(unit, fn)
-        if spec["result"] is not None and DOTS.match(spec["result"]):
-            n = len([r for r in own_statements(fn) if isinstance(r, ast.Return)])
-            row = field_row(unit, fn, "result")
-            first_step(unit, row, f"«{names['result']}» ещё не написан",
-                      [f"Вместо ... напиши, что функция возвращает и когда. В коде {n} return - значит, и случаев {n}. К каждому допиши, при каких "
-                       f"{' и '.join(params_of(fn))} он бывает."])
-            return True
-    return False
+    parts = two_parts(half) or [half["kind"]]
+    if "tests" in parts and test is None or not all(part_left(unit, fn, test, part) for part in parts):
+        if len(parts) > 1:                      # «нет теста для hint_count» - не про код: сверку кода это не должно останавливать
+            FOUND[:] = [f for f in FOUND if not (in_cell(unit, f) and f["kind"] in ("untested", "emptytest"))]
+        return False
+    first_step(unit, *part_step(unit, fn, test, parts[0]))
+    if len(parts) > 1:
+        HALF_STATE[unit.cell] = [(part, "-") for part in parts]
+    return True
 
 
 def given_touched(unit):
@@ -14624,6 +16089,9 @@ def half_look(unit, sandbox):
     half = half_task(unit)
     fn, test = half_parts(unit, half) if half else (None, None)
     if fn is None:
+        return
+    if half.get("then"):
+        two_look(unit, sandbox, half, fn, test)
         return
     for f in FOUND:                             # спецификация и тесты здесь - само задание
         if f["kind"] in SPEC_KINDS and f["sign"] == "!" and in_cell(unit, f):
@@ -14654,6 +16122,147 @@ def half_focus(unit):
         FOUND[:] = [f for f in FOUND if f is first or not any(f is m for m in mine)]
     else:                                       # тесты прошли, договор сошёлся: «в конце нет return» здесь не ошибка
         FOUND[:] = [f for f in FOUND if not (any(f is m for m in mine) and f["kind"] in ("noreturn-end", "unusedparam"))]
+
+
+# ------------------------------------------------ две части в задаче (СР3-2): код и тесты или спецификация и тесты
+def part_of(half, fn, f):
+    """К какой части задачи относится находка: всё под функцией - тесты; упавшая чужая функция - тоже (тест дал ей не то). О том, что его
+    функция пустая или печатает вместо return, сказано в строке вызова, но это про код."""
+    if half["kind"] == "code" and f["kind"] in ("noreturn", "call", "empty") and f["title"].startswith((f"функция {fn.name} ", f"{fn.name}(")):
+        return "code"
+    return "tests" if (f["line"] or fn.lineno) > fn.end_lineno or half["kind"] == "spec" and f["kind"] in TEST_SYMPTOMS else half["kind"]
+
+
+def two_look(unit, sandbox, half, fn, test):
+    """У каждой части свой знак, а находка на экране одна - первая по порядку частей. Части судят отдельно: тесты - по спецификации (или по
+    верному коду коллеги), поэтому ошибка в коде не делает верные тесты неверными."""
+    parts, mine = two_parts(half), [f for f in FOUND if in_cell(unit, f)]
+    for f in mine:
+        if f["kind"] in SPEC_KINDS and f["sign"] == "!":
+            f["sign"] = "✗"
+    rest = [f for f in FOUND if not any(f is m for m in mine)]
+    mine = [f for f in mine if f["kind"] not in ("mutant", "negtest", "untested", "emptytest", "note")]       # какие тесты нужны, говорит лист
+    state, shown, hints = [], None, []
+    for part in parts:
+        if test is not None and part_left(unit, fn, test, part):
+            state.append((part, "-"))
+            continue
+        FOUND[:] = rest + [f for f in mine if part_of(half, fn, f) == part]
+        if part == "tests":
+            FOUND[:] = [f for f in FOUND if not (in_cell(unit, f) and f["kind"] in TEST_SYMPTOMS)]
+            if test is None:
+                add(2, "✗", unit.file, fn.lineno, f"тест-функции {half['test']} больше нет, а она дана в заготовке", ["Верни её под функцию и пиши проверки в ней:",
+                    f"    def {half['test']}():", "        ..."], kind="giventest", key=f"giventest:{unit.cell}")
+            elif half["kind"] == "spec" and (measured(unit.file, fn) or {}).get("size") and list_call_shape(unit, fn, test):
+                pass
+            elif half["kind"] == "spec" and any(f["kind"] == "sigarg" and in_cell(unit, f) for f in FOUND) and list_tests(unit, sandbox, half, fn, test):
+                FOUND[:] = [f for f in FOUND if not (in_cell(unit, f) and f["kind"] == "sigarg")]
+            elif not tests_elsewhere(unit, fn, test) and not any(f["sign"] == "✗" and in_cell(unit, f) for f in FOUND):
+                if half["kind"] == "code":
+                    border_tests(unit, sandbox, half, fn, test, lambda *values: promised(unit, fn, list(values)))
+                else:
+                    list_tests(unit, sandbox, half, fn, test)
+        elif part == "spec" and not any(f["sign"] == "✗" and in_cell(unit, f) for f in FOUND):
+            rest_of_spec(unit, sandbox, fn)
+        half_focus(unit)
+        now = [f for f in FOUND if in_cell(unit, f)]
+        wrong = next((f for f in now if f["sign"] == "✗"), None)
+        if part == "code" and wrong and wrong["kind"] == "unfinished":
+            case_words(unit, fn, wrong)
+        if wrong is None and part == "code":
+            now = []                            # код отвечает по спецификации: мелкие советы - не сейчас
+        state.append((part, "✗" if wrong else "!" if now else "✓"))
+        shown = shown or wrong
+        hints += [] if wrong else now
+    FOUND[:] = rest + ([shown] if shown else hints)
+    HALF_STATE[unit.cell] = state
+    left = next((part for part, sign in state if sign == "-"), None)
+    if shown is None and left:
+        ready = next(part for part, sign in state if sign != "-")
+        line, title, fix = part_step(unit, fn, test, left)
+        HALF_NEXT[unit.cell] = add(6, "-", unit.file, line, f"{PART_WORDS[ready][2] if dict(state)[ready] == '✓' else PART_WORDS[ready][0] + ' есть'}. Осталась вторая часть - "
+                                   f"{PART_WORDS[left][0]}: {title}", fix, kind="half", key=f"half:{unit.cell}")
+        FOUND.pop()
+
+
+def case_words(unit, fn, f):
+    """«для вызова hint_count(12) в ней нет ответа» - назвать этот случай словами «Результата»: он в коде ещё не написан."""
+    m = re.search(rf"для вызова {fn.name}\((.+?)\) в ней", f["title"])
+    try:
+        want = promised(unit, fn, [ast.literal_eval(m.group(1))]) if m else Ellipsis
+    except (ValueError, SyntaxError):
+        return
+    c = next((c for c in result_clauses(unit.file, fn) if want is not Ellipsis and c["value"] is not Ellipsis and same_answer(c["value"], want)), None)
+    if c is not None:
+        f.update(title=f"{fn.name}({m.group(1)}): по спецификации {shown_answer(want)}, а ни один return не сработал",
+                 fix=[f"Этого случая в коде ещё нет: «{short_clause(c, 70)}». Допиши его последней строкой функции: свой return."], why="")
+
+
+def list_call_shape(unit, fn, test):
+    """team_state(1, 2, 3, 4) и team_state(): список передан без квадратных скобок. True - сказано."""
+    for c in [n for n in ast.walk(test) if isinstance(n, ast.Call) and call_name(n) == fn.name and len(n.args) != 1 and not n.keywords and n.lineno == n.end_lineno]:
+        row = source_line(unit.file, c.lineno)
+        text = f"{fn.name}([{', '.join(segment(unit, a) for a in c.args)}])"
+        new = row[:char_col(row, c.col_offset)] + text + row[char_col(row, c.end_col_offset):]
+        FOUND[:] = [f for f in FOUND if not in_cell(unit, f)]
+        add(6, "✗", unit.file, c.lineno, f"в {segment(unit, c)} нет квадратных скобок",
+            ["Пустой список - это [], его тоже передают в круглых скобках:" if not c.args else f"{fn.name} ждёт один список, а не {len(c.args)} {plural(len(c.args), 'значение', 'значения', 'значений')}. "
+             "Список пишут в квадратных скобках:"], kind="border", key=f"listarg:{unit.cell}", node=c, before=row.strip(), after=new.strip())
+        return True
+    return False
+
+
+def list_tests(unit, sandbox, half, fn, test):
+    """Тесты к чужой верной функции: вход - список, ожидаемое - то, что она и правда отвечает, на листе названо, какие длины проверить. True - число
+    вместо списка: сказано точнее, чем по сигнатуре."""
+    one, call = measured(unit.file, fn), next((n for n in ast.walk(test) if isinstance(n, ast.Call) and call_name(n) == fn.name), test)
+    if one is None:
+        return
+    checks, params = asked_checks(unit, sandbox, fn, test, careful=True), ", ".join("..." for _ in params_of(fn))
+    whole = {"list": "список", "tuple": "кортеж", "str": "текст"}.get(one["type"], "значение")
+
+    def tell(line, title, fix, why="", key="border", **more):
+        add(6, "✗", unit.file, line, title, fix, why, kind="border", key=f"{key}:{unit.cell}", span=text_span(unit.file, line, half["test"]), **more)
+    if any(in_cell(unit, f) and f["kind"] == "argorder" for f in FOUND):
+        next(f for f in FOUND if in_cell(unit, f) and f["kind"] == "argorder")["sign"] = "✗"
+        return
+    if not checks:
+        tell(test.lineno, f"{test.name} ничего не сравнивает", ["Проверка - это сравнение: слева ответ функции, потом ожидаемый ответ, потом название:",
+                                                                 "    " + test_check_line(unit, f"{fn.name}({params})", "...", "...", params)])
+        return
+    for c in checks:
+        row = source_line(unit.file, c["line"])
+        if one["size"] and not isinstance(c["x"], (list, tuple, str)):       # team_state(4): число вместо списка
+            text = f"{fn.name}({c['x']!r})"
+            new = row.replace(text, f"{fn.name}({one['make'](c['x'])!r})", 1) if type(c["x"]) is int and 0 <= c["x"] <= 12 and text in row else None
+            tell(c["line"], f"{fn.name} ждёт {whole}, а в тесте {'число' if isinstance(c['x'], (int, float)) else 'значение'} {c['x']!r}",
+                 [f"Передай сам {whole}. {c['x']} {plural(c['x'], 'элемент', 'элемента', 'элементов')} - это" + (":" if new else f", например, {one['make'](min(c['x'], 12))!r}.")
+                  if type(c["x"]) is int and c["x"] >= 0 else f"Передай сам {whole} в квадратных скобках."], key="listarg", before=row.strip() if new else None, after=new.strip() if new else None)
+            return True
+        if same_answer(c["expected"], c["actual"]):
+            continue
+        shown, right = shown_answer(c["expected"]), shown_answer(c["actual"])
+        new = next((row.replace(f"), {q},", f"), {right},", 1) for q in (shown, repr(c["expected"])) if row.count(f"), {q},") == 1), None)
+        n = len(c["x"]) if one["size"] else c["x"]
+        tell(c["line"], f"тест {one['on'](n)} ждёт {shown}, а функция отвечает {right}",
+             ["Код коллеги верный, значит, ошибся тест. Найди в «Результате» строку, под которую подходит этот вход" + (":" if new else ".")],
+             "На один вход - один ответ, и тест ждёт именно его.", "expect", before=row.strip() if new else None, after=new.strip() if new else None)
+        return
+    have = {len(c["x"]) if one["size"] else c["x"] for c in checks}
+    lost = [x for x in half.get("asked", []) if x not in have]
+    if not lost:
+        return
+    edge = [x for x in half["asked"] if x]
+    if len(lost) == len(half["asked"]) or lost == edge:
+        tell(test.lineno, "граница не проверена" if lost == edge else "нет ни одного теста с листа",
+             ["Граница - там, где ответ меняется. " + f"Найди её в коде: посмотри, с каким числом сравнивают len({one['name']}). Нужны два теста: последний {whole}, на котором "
+              "ответ ещё прежний, и первый, на котором он уже другой." + ("" if lost == edge else f" И ещё один - на пустой {whole}.")],
+             "Ошибка чаще всего прячется ровно на границе.")
+        return
+    names = [f"пустой {whole}" if x == 0 else f"{whole} из {x}" for x in lost]
+    tell(test.lineno, f"нет теста на {' и на '.join(names)}", [f"Допиши {'его' if len(lost) == 1 else 'их'}. Ожидаемый ответ возьми из «Результата»:"] +
+         ["    " + test_check_line(unit, f"{fn.name}({one['make'](x)!r})", "...", names[k], "") for k, x in enumerate(lost)],
+         "На листе названы три теста: пустой список и граница с двух сторон.")
 
 
 # ------------------------------------------------ нет кода: тесты даны, их не меняют
@@ -14711,15 +16320,21 @@ def answer_borders(unit, fn):
     return out
 
 
-def asked_checks(unit, sandbox, fn, test):
-    """Проверки fn в его тесте, как они выполнились: [{x, expected, actual, line, name}]. Годятся и проверки в цикле."""
+def asked_checks(unit, sandbox, fn, test, answers=None, careful=False):
+    """Проверки fn в его тесте, как они выполнились: [{x, expected, actual, line, name}]. Годятся и проверки в цикле. answers - отвечает вместо
+    его функции (тесты судят по спецификации, даже если код ещё неверный); careful - упавшая функция не обрывает остальные проверки."""
     ns, _ = fresh_namespace(unit, sandbox)
     if ns is None or fn.name not in ns or test.name not in ns:
         return []
     real, asked, out = ns[fn.name], [], []
 
     def watched(*args, **named):
-        value = real(*args, **named)
+        try:
+            value = answers(*args, *named.values()) if answers else real(*args, **named)
+        except Exception:
+            if not careful:
+                raise
+            value = Ellipsis
         asked.append(args + tuple(named.values()))
         return value
 
@@ -14773,8 +16388,8 @@ def tests_elsewhere(unit, fn, test):
     return False
 
 
-def border_tests(unit, sandbox, half, fn, test):
-    checks = asked_checks(unit, sandbox, fn, test)
+def border_tests(unit, sandbox, half, fn, test, answers=None):
+    checks = asked_checks(unit, sandbox, fn, test, answers)
     label = LABELS[spec_style(unit)]["result"]
     whose, where_in = CASES.get(label, (label, label))
     swapped = next((f for f in FOUND if in_cell(unit, f) and f["kind"] == "argorder"), None)
@@ -14796,7 +16411,7 @@ def border_tests(unit, sandbox, half, fn, test):
         row, shown = source_line(unit.file, c["line"]), shown_answer(c["expected"])
         call = f"{fn.name}({c['x']!r})"
         new = next((row.replace(f"{call}, {q}", f"{call}, {shown_answer(want)}", 1) for q in (shown, repr(c["expected"])) if f"{call}, {q}" in row), None)
-        copied = same_answer(c["expected"], c["actual"])
+        copied = not answers and same_answer(c["expected"], c["actual"])
         tell(c["line"], f"тест на {c['x']!r} ждёт {shown}, а «{label}» обещает {shown_answer(want)}",
              ["Ожидаемое берут из спецификации, а не из ответа функции: такой тест проходит и прячет ошибку" + (":" if new else ".") if copied else
               f"Найди в «{where_in}» строку, под которую подходит {c['x']!r}" + (":" if new else ".")],
@@ -14875,10 +16490,10 @@ def bug_note(unit, fn, test, wrong):
 
 
 # ------------------------------------------------ нет спецификации: предусловие и побочные эффекты
-def range_only(fn, pre):
-    """В предусловии только числа для параметра («row от 1 до 30», «1 <= row <= 30», «целое положительное число»): условия или None."""
+def range_only(fn, pre, size=False):
+    """В предусловии только числа для параметра («row от 1 до 30», «1 <= row <= 30», «целое положительное число») или длина («players не пустой»): условия или None."""
     pre = re.sub(r"\bне\s*отрицательн\w+", "не меньше 0", pre)
-    groups = clause_condition(re.sub(r"(?<!не)(?<!не )\bположительн\w+", "больше 0", pre))
+    groups = clause_condition(re.sub(r"(?<!не)(?<!не )\bположительн\w+", "больше 0", pre), size)
     return groups if groups else None
 
 
@@ -14896,18 +16511,19 @@ def guard_says(fn, name, x):
 
 def range_in_precondition(unit, fn, pre, label):
     """«row от 1 до 30», а на 0 и на 31 функция отвечает None: это «Результат», а не предусловие (лаба 12, heron). True - сказано."""
-    one, groups = number_param_only(unit.file, fn), range_only(fn, pre)
+    one = measured(unit.file, fn)
+    groups = range_only(fn, pre, one["size"]) if one else None
     if one is None or not groups:
         return False
-    name, marks = one[0], {n for g in groups for _, n, _ in g}
-    outside = [x for n in marks for x in (n - 1, n, n + 1) if holds(groups, x) is False]
-    if not outside or not all(guard_says(fn, name, x) for x in outside):
+    name, marks = one["name"], {n for g in groups for _, n, _ in g}
+    outside = [x for n in marks for x in (n - 1, n, n + 1) if holds(groups, x) is False and (not one["size"] or x >= 0)]
+    if not outside or not all(guard_says(fn, name, one["make"](x)) for x in outside):
         return False
     row = field_row(unit, fn, "pre")
     line, x = source_line(unit.file, row), min(outside, key=abs)
     ready = pre in line
-    add(6, "!", unit.file, row, f"в «{label}» у {fn.name} лишнее: на {name} = {x} функция отвечает сама",
-        [f"Предусловие - то, что обязан дать тот, кто вызывает, потому что функция этого не проверяет. А числа она проверяет и сама отвечает None: им место в "
+    add(6, "!", unit.file, row, f"в «{label}» у {fn.name} лишнее: " + (one["on"](x) if one["size"] else f"на {name} = {x}") + " функция отвечает сама",
+        [f"Предусловие - то, что обязан дать тот, кто вызывает, потому что функция этого не проверяет. А {'пустой ' + LENGTH_TYPES[one['type']][2] if one['size'] else 'числа'} она проверяет и сама отвечает None: {'ему' if one['size'] else 'им'} место в "
          f"«{CASES.get(LABELS[spec_style(unit)]['result'], ('', LABELS[spec_style(unit)]['result']))[1]}»." + (" Здесь остаётся только то, чего в коде нет:" if ready else "")],
         "Иначе одна строка разрешает такой вход, а другая запрещает.", kind="specpre", key=f"specpre:{fn.name}", span=text_span(unit.file, row, pre),
         before=line.strip() if ready else None, after=line.strip().replace(pre, type_precondition(fn, [name]), 1) if ready else None)
@@ -14923,33 +16539,29 @@ def rest_of_spec(unit, sandbox, fn):
         row = field_row(unit, fn, field)
         add(6, "✗", unit.file, row, title, fix, why, kind="specpre" if field == "pre" else "specside", key=f"half:{field}:{fn.name}",
             span=text_span(unit.file, row, names[field]), **more)
+    one = measured(unit.file, fn)
+    size = bool(one and one["size"])
     if pre is not None and DOTS.match(pre):
         tell("pre", f"«{names['pre']}» ещё не написано",
              ["Предусловие - то, чего функция сама не проверяет и ждёт от того, кто вызывает. Посмотри, какие проверки в коде есть: на них она отвечает "
-              "сама. А что будет, если передать вместо числа текст?"])
+              f"сама. А что будет, если передать вместо {'списка число' if size else 'числа текст'}?"])
         return
-    one = number_param_only(unit.file, fn)
-    if pre is not None and NO_EFFECT.match(pre) and one is not None and not any(asks_type(n.test) for n in own_statements(fn) if isinstance(n, ast.If)):
-        _, trouble = run_with(unit, sandbox, fn, ("5",))
-        if trouble and "TypeError" in trouble:
-            row = field_row(unit, fn, "pre")
-            line = source_line(unit.file, row)
-            tell("pre", f"«{names['pre']}: {pre.strip()}», а {fn.name}(\"5\") падает с TypeError",
-                 [f"Проверки типа в коде нет. Значит, о том, чтобы {one[0]} было числом, должен позаботиться тот, кто вызывает:"],
-                 "Без предусловий обходится только функция, которая отвечает на любой вход.", before=line.strip(),
-                 after=line.strip().replace(pre.strip(), type_precondition(fn, [one[0]]), 1))
-            return
-    if pre and one is not None and not NO_EFFECT.match(pre) and not re.search(r"цел|числ|\bint|\bfloat|\bтип|не\s+(?:строк|текст|str)|Zahl|ganz", pre, re.I) and \
-            not any(asks_type(n.test) for n in own_statements(fn) if isinstance(n, ast.If)):
-        _, trouble = run_with(unit, sandbox, fn, ("5",))
-        if trouble and "TypeError" in trouble:
-            line = source_line(unit.file, field_row(unit, fn, "pre"))
-            ready = pre.strip() in line
-            tell("pre", f"в «{names['pre']}» нет главного: {fn.name}(\"5\") падает с TypeError",
-                 [f"Проверки типа в коде нет. Значит, о том, чтобы {one[0]} было числом, должен позаботиться тот, кто вызывает" + (":" if ready else ".")],
-                 "На остальное функция отвечает сама, это уже сказано в «Результате».", before=line.strip() if ready else None,
-                 after=line.strip().replace(pre.strip(), type_precondition(fn, [one[0]]), 1) if ready else None)
-            return
+    alien, whom = (5 if size else "5"), {"list": "списком", "tuple": "кортежем", "str": "текстом"}.get(one["type"], "числом") if one else ""
+    named = r"спис|\blist\b|\[" if size and one["type"] == "list" else r"кортеж|tuple" if size and one["type"] == "tuple" else r"строк|текст|\bstr\b" if size else \
+        r"цел|числ|\bint|\bfloat|\bтип|не\s+(?:строк|текст|str)|Zahl|ganz"
+    trusts = one is not None and not any(asks_type(n.test) for n in own_statements(fn) if isinstance(n, ast.If))       # тип сама не проверяет
+    _, trouble = run_with(unit, sandbox, fn, (alien,)) if trusts and pre else (None, None)
+    if trouble and "TypeError" in trouble and (NO_EFFECT.match(pre) or not re.search(named, pre, re.I)):
+        line, need = source_line(unit.file, field_row(unit, fn, "pre")), f"Проверки типа в коде нет. Значит, о том, чтобы {one['name']} {'был' if size else 'было'} {whom}, должен позаботиться тот, кто вызывает"
+        ready = pre.strip() in line
+        after = line.strip().replace(pre.strip(), type_precondition(fn, [one["name"]]), 1) if ready else None
+        if NO_EFFECT.match(pre):
+            tell("pre", f"«{names['pre']}: {pre.strip()}», а {fn.name}({'5' if size else chr(34) + '5' + chr(34)}) падает с TypeError", [need + ":"],
+                 "Без предусловий обходится только функция, которая отвечает на любой вход.", before=line.strip(), after=after)
+        else:
+            tell("pre", f"в «{names['pre']}» нет главного: {fn.name}({'5' if size else chr(34) + '5' + chr(34)}) падает с TypeError", [need + (":" if ready else ".")],
+                 "На остальное функция отвечает сама, это уже сказано в «Результате».", before=line.strip() if ready else None, after=after)
+        return
     if side is not None and DOTS.match(side):
         tell("side", f"«{names['side']}» ещё не написаны",
              ["Что функция делает, кроме return: печатает, спрашивает, меняет список или файл? Смотри только на строки внутри функции. Если ничего - так и "
@@ -15017,7 +16629,7 @@ def half_done_words(selected):
         return []
     if k + 1 < len(order):
         t = order[k + 1]
-        return [f"Задача {order[k]['n']} готова. Следующая - задача {t['n']} {quoted(t['title'])}: {HALF_WORK[t['half']['kind']]}."]
+        return [f"Задача {order[k]['n']} готова. Следующая - задача {t['n']} {quoted(t['title'])}: {(BOTH_WORK if t['half'].get('then') else HALF_WORK)[t['half']['kind']]}."]
     return [f"Задача {order[k]['n']} готова."]
 
 
@@ -15043,7 +16655,7 @@ def half_extra(found, clock):
     """Файл запускается, все задачи проверены, время ещё есть: одна готовая правка или None."""
     if not half_sheet(PROFILE[0]) or DRILL_END - clock["sec"] < 60:
         return None
-    return next((f for f in found if f["sign"] == "✗" and f.get("after")), None) or \
+    return next((f for f in found if f["sign"] == "✗" and (f.get("after") or f["kind"] == "sheetcall" and any(x.startswith("    ") for x in f["fix"]))), None) or \
         next((f for f in found if f["sign"] == "✗" and f["kind"] == "note"), None)
 # ============================================================== закрытые данные, счётчик класса, свои операторы (лаба 17)
 OPERATORS = {"__add__": "+", "__sub__": "-", "__mul__": "*", "__eq__": "==", "__lt__": "<", "__gt__": ">", "__le__": "<=",
@@ -18231,6 +19843,8 @@ def check_tests_runtime(unit, sandbox):
         etype, emsg, line, func, _ = e
         if argument_told(unit, line) or crash_told(unit, line, emsg) or unit.classes and told(unit, line):     # на этой строке причина уже названа
             continue
+        if test_own_fault(unit, t, etype, line):      # age_difference("двадцать", 10): виноват тест, а не код коллеги
+            continue
         fix = [cap(hint_for(etype, emsg, "Посмотри строку, где упало, и переменные в ней.", unit, line)) + ".",
                f"Python пишет: {etype}: {emsg}"]
         record = record_crash_fix(unit, line, etype, emsg) if line and not unit.classes else None
@@ -18270,6 +19884,7 @@ def check_tests_runtime(unit, sandbox):
         add(6, "✗", unit.file, t.lineno, f"тест {t.name} остановился: функция спросила input()",
             ["Функцию с input() тест проверить не может. Пусть она получает значение параметром, а input() - в main."],
             kind="testwait", key=f"testwait:{t.name}")
+    check_alien_tests(unit)
     good = [o for o in outcome if not o[2] and not o[3] and not o[4]]
     if good:
         check_mutants(unit, sandbox, [o[0] for o in good], good)
@@ -18480,6 +20095,11 @@ def check_mutants(unit, sandbox, tests, outcome):
         if err or lim:
             broken |= {c.func.id for c in ast.walk(t) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
                        and c.func.id in unit.funcs}
+    for t, checks, _, _, _ in outcome:          # проверка не прошла на data или positive_count: виновата функция, которую вызвали строкой выше
+        if any(not x["ok"] and not any(isinstance(c, ast.Call) and call_name(c) in unit.funcs and not is_helper(call_name(c)) for n in ast.walk(t) if
+                                       getattr(n, "lineno", 0) == x["line"] for c in ast.walk(n)) for x in checks):
+            broken |= {f.name for f in tested_functions(unit, [t])}
+    broken |= VOID_TESTS | said_wrong(unit, sandbox)        # подмены в неверной функции советовали бы тесты под её же ошибку
     funcs = [f for f in funcs if f.name not in broken]
     if not funcs:
         return
@@ -18532,7 +20152,16 @@ def check_mutants(unit, sandbox, tests, outcome):
         if (fn.name, line) in shown or len(shown) >= 5:
             continue
         fix = []
-        if suggestion:
+        what = changes_what(unit, fn) if suggestion else None
+        if what:                                # функция без ответа: тест сверяет сам список (или глобальную переменную)
+            rows, plain = state_rows(fn, what, *suggestion)
+            check = " | ".join(rows)
+            if check in offered:
+                offered[check]["title"] += f" (и в строке {line})"
+                shown.add((fn.name, line))
+                continue
+            fix += ["Добавь в тест такую проверку (это то, что выходит у твоей функции сейчас; сверь со спецификацией):"] + ["    " + x for x in rows]
+        elif suggestion:
             args, value = suggestion
             shown_args = shown_args_of(fn.name, args)
             check = f"{fn.name}({shown_args}) -> {short_repr(value, 80)}"
@@ -18573,10 +20202,11 @@ def distinguish(unit, sandbox, tests, fn, mutant, consts):
         return None
     base_args = literal_args(unit, tests, fn.name)
     ints = int_positions(fn)
+    what = changes_what(unit, fn)               # remove_negatives ничего не возвращает: сравниваем список после вызова
     for args, _ in base_args:
-        for cand in [args] + [c for c in variations(args, consts) if fits_signature(fn, c, ints)]:
-            a = call_safely(ns_orig[fn.name], cand, sandbox, unit)
-            b = call_safely(ns_mut[fn.name], cand, sandbox, unit)
+        for cand in [args] + [c for c in variations(args, consts) + (list_variations(args, consts) if what else []) if fits_signature(fn, c, ints)]:
+            a = call_state(ns_orig, fn, cand, what, sandbox, unit) if what else call_safely(ns_orig[fn.name], cand, sandbox, unit)
+            b = call_state(ns_mut, fn, cand, what, sandbox, unit) if what else call_safely(ns_mut[fn.name], cand, sandbox, unit)
             if a[0] == "ok" and (b[0] != "ok" or not values_equal(a[1], b[1])):
                 if any(values_equal(cand, x) for x, _ in base_args):
                     continue
@@ -19491,6 +21121,8 @@ def answer_hint(want, got, what="ответ"):
             return f"Лишние пробелы по краям ({what} {got!r}) - их убирает strip()."
         if got.lower() == want.lower():
             return f"Отличаются только большие и маленькие буквы ({what} {got!r})."
+        if got.replace(" ", "") == want.replace(" ", ""):
+            return "Отличаются только пробелы: сравни оба текста буква в букву."
         return ""
     if isinstance(want, (int, float)) and not isinstance(want, bool):
         if abs(want) > 1 and abs(got - want ** 2) < 0.000001:
@@ -19562,7 +21194,7 @@ def run_sheet_calls(unit, sandbox, calls, mutant=None):
         tree = ast.parse(item["call"], mode="eval")
         used = [call_name(c) for c in ast.walk(tree) if isinstance(c, ast.Call) and call_name(c) not in dir(builtins)]
         data = names_loaded(tree) - set(used) - set(dir(builtins))
-        name = used[0] if used else next((touched[x] for x in sorted(data) if x in touched), None)
+        name = used[0] if used else item.get("of") or next((touched[x] for x in sorted(data) if x in touched), None)
         fn = unit.funcs.get(name)
         if fn is None or is_empty(fn) or data & spoiled:
             spoiled |= data                     # add_book ещё нет - проверять, что стало со списком, рано
@@ -19574,6 +21206,7 @@ def run_sheet_calls(unit, sandbox, calls, mutant=None):
         r = run_code(lambda: eval(compile(tree, "sheet", "eval"), ns), {}, sandbox, files={unit.path}, limit=60000,
                      trace_file=unit.path, calls=[])
         r["argv"], r["was"], r["spec"], r["rule"] = argv, was.get(item["call"]), item.get("spec", False), item.get("rule", "")
+        r.update({k: item.get(k, "") for k in ("said", "label", "after", "of")})
         want = ast.literal_eval(item["want"])
         good = not (r["error"] or r["limit"] or r["waiting"]) and same_answer(r["value"], want)
         out.append((item["call"], fn, item["want"], r, good, bool(used)))
@@ -19658,7 +21291,7 @@ def check_sheet_calls(unit, sandbox, task):
         if inner & (told - {fn.name}):
             continue                            # виновата функция внутри - о ней уже сказано
         theirs = r["spec"] and fn.name in (task.get("start") or {})      # код коллеги, ошибку в нём нашли тесты (РНО3)
-        if r["rule"] or r["spec"] and task.get("tested"):
+        if r["rule"] or r["said"] or r["spec"] and task.get("tested"):
             drop_symptoms(unit, fn)
         if r["rule"] and not r["limit"]:        # лаба 14: сначала точная ошибка в самой функции, потом новое требование
             if any(f["sign"] == "✗" and f["file"] == unit.file and f["kind"] in ("typeword", "nonetext", "unfinished", "noreturn", "empty")
@@ -19670,6 +21303,8 @@ def check_sheet_calls(unit, sandbox, task):
         crash = [f for f in here if f["kind"] in ("cellrun", "example") and f["after"] is None]     # «действие с данными не того типа»
         if prints_answer(unit, fn) or any(f["kind"] != "example" and f not in crash for f in here):
             continue                            # печатает вместо return, не дописана, return в цикле - сначала это
+        if r["said"] and explain_said(unit, sandbox, task, fn, text, want, r, res):
+            continue
         cases = [(a, b, c, 0) for a, b, c in spec_answers(fn, task)]
         if crash and any(f["kind"] == "cellrun" for f in crash):
             if not (cases and (half_compare_fix(unit, sandbox, fn, calls) or any(c[2] is None for c in cases) and (
@@ -19678,13 +21313,21 @@ def check_sheet_calls(unit, sandbox, task):
             FOUND[:] = [f for f in FOUND if f not in crash]     # падение - следствие: точная причина - ниже
         key, span = f"sheetcall:{unit.cell}:{fn.name}", text_span(unit.file, fn.lineno, fn.name)
         rule = parse_spec(ast.get_docstring(fn) or "").get("result") or ""
-        rule = f" По спецификации она возвращает: {clip(rule, 170)}" if rule else ""
+        rule = f" По спецификации она возвращает: {clip(rule, 170)}" if rule and not re.match(r"(?:нет|None|ничего)\b", rule) else ""
         if r["limit"]:
             loop, steps = endless_loop(unit, r["at"])
             if not any(f["kind"] == "cellhang" and f["file"] == unit.file for f in FOUND):
                 add(2, "✗", unit.file, loop.lineno if loop is not None else fn.lineno,
                     f"{text} - вызов из листа - не заканчивается: бесконечный цикл", steps, kind="sheetcall", key=key,
                     node=loop.test if loop is not None else None)
+            continue
+        mine = r["spec"] and bool(half_task(unit)) and direct
+        at = next((k for k, c in enumerate(cases) if c[0] == text), None) if mine else None
+        exact = answer_fix(unit, sandbox, fn, cases, at, "return") if at is not None else None
+        exact = exact or (answer_fix(unit, sandbox, fn, cases, at, "sign") if at is not None else None)
+        if exact:                               # СР3-2: код пишет он по готовой спецификации - правка одной строки, проверенная на всех вызовах
+            add(2, "✗", unit.file, exact["line"], f"{text}: по спецификации {want}, а " + (f"{fn.name} падает" if r["error"] else f"у тебя {shown_answer(r['value'])}"),
+                exact["fix"], "Функцию я проверил сам, на границах «Результата».", kind="sheetcall", key=key, before=exact["before"], after=exact["after"])
             continue
         made = helper_guard(unit, sandbox, fn, cases) or guard_advice(unit, sandbox, fn, cases) if \
             want == "None" and cases and (r["error"] or r["value"] is not None) and not (
@@ -19735,6 +21378,9 @@ def check_sheet_calls(unit, sandbox, task):
                     [cap(step or hint_for(etype, emsg, None, unit, line)) + "."], why, kind="cellrun", key=key)
             continue
         got = short_repr(r["value"], 60)
+        if r["said"] and isinstance(ast.literal_eval(want), str):
+            want = shown_answer(ast.literal_eval(want))         # "Сидоров П." в тех же кавычках, что и в коде
+            got = shown_answer(r["value"]) if isinstance(r["value"], str) else got
         hit = last_fell_off(unit, r) if direct and r["value"] is None else None
         by = "по спецификации" if r["spec"] else "по листу"
         if hit is not None:
@@ -19751,14 +21397,14 @@ def check_sheet_calls(unit, sandbox, task):
                 f"По листу после вызова {state[0]} = {clip_code(state[2])}, а у тебя {clip_code(short_repr(state[3]['value'], 60))}.",
                 kind="notstored", key=key, node=made["node"], before=made["before"], after=made["after"])
             continue
-        shown = [f"    {by}: {want}", f"    {'у тебя:':<{len(by) + 1}} {got}"]
-        told_why = "Такого вызова на листе нет, но так обещает спецификация с листа." if r["spec"] else \
-            r["rule"] if r["rule"] and want == "None" else "Это вызов из листа - сверяй с ним свой ответ."
+        shown = (test_first(unit, task, fn, text, want, r) if r["said"] else []) + [f"    {by}: {want}", f"    {'у тебя:':<{len(by) + 1}} {got}"]
+        told_why = ("Функцию я проверил сам, на границах «Результата»." if half_task(unit) else "Такого вызова на листе нет, но так обещает спецификация с листа.") if r["spec"] else \
+            r["said"] or (r["rule"] if r["rule"] and want == "None" else "Это вызов из листа - сверяй с ним свой ответ.")
         title = f"{text}: {by} {want}, а у тебя {got}" if direct and len(text) + len(want) + len(got) < 90 else \
             f"{fn.name} отвечает не как {'в спецификации' if r['spec'] else 'в листе'}" if direct else \
             f"после вызова {fn.name} в {text} не то, что в листе"
         if text not in title:
-            told_why = f"Вызов: {text}. {r['rule']}" if r["rule"] else f"Вызов из листа: {text}. Сверяй с ним свой ответ."
+            told_why = f"Вызов: {r['after'] or text}. {r['rule'] or r['said']}" if r["rule"] or r["said"] else f"Вызов из листа: {text}. Сверяй с ним свой ответ."
         lost = next((f for f in FOUND if f["kind"] == "lost" and f["sign"] == "!" and f["file"] == unit.file and
                      fn.lineno <= f["line"] <= fn.end_lineno), None)
         if lost:                                # лаба 12: cross_product(a, b) отдельной строкой в triple_product
@@ -19780,10 +21426,11 @@ def check_sheet_calls(unit, sandbox, task):
             a, b = segment(unit, left), segment(unit, right)
             if theirs and start_unchanged(unit, fn) and not in_note(unit, {t.name for t in test_functions(unit)}):
                 shown = ["Сначала запиши комментарием под запуском, что показал протокол, потом меняй функцию."] + shown
-            fix = shown + [(f"Дело в границе: знак {old} не берёт случай, когда {a} и {b} равны, а по листу он нужен."
+            law, mine = ("по спецификации", bool(half_task(unit))) if r["spec"] else ("по листу", False)
+            fix = shown + [(f"Дело в границе: знак {old} не берёт случай, когда {a} и {b} равны, а {law} он нужен."
                             if old in ("<", ">") else
-                            f"Дело в границе: знак {old} берёт и случай, когда {a} и {b} равны, а по листу он не нужен.") +
-                           f"{rule} С {new} все примеры листа для {fn.name} сходятся:"]
+                            f"Дело в границе: знак {old} берёт и случай, когда {a} и {b} равны, а {law} он не нужен.") +
+                           (f" С {new} все ответы сходятся со спецификацией:" if mine else f"{rule} С {new} все примеры листа для {fn.name} сходятся:")]
             add(2, "✗", unit.file, right.lineno, title, fix, told_why,
                 kind="sheetcall", key=key, span=(char_col(line, left.col_offset), char_col(line, right.end_col_offset)),
                 before=line.strip(), after=fixed.strip())
@@ -21555,6 +23202,30 @@ def check_protocol(sandbox, profile):
                 [f"Лист просит выяснить, что {'он означает' if one else 'они означают'}. Посмотри на if в начале {name}, вызови "
                  f"её так, чтобы она вернула {word_list(lost)}, и запиши комментарием, как здесь:", sample],
                 kind="protocol", key=f"protocol:{name}")
+        elif task["explore"].get("roots") and not wrong and home.compiled and as_given(home, home.funcs[name], task):
+            plain_roots(home, sandbox, home.funcs[name], blocks, spot, task["explore"]["codes"])
+
+
+def plain_roots(unit, sandbox, fn, blocks, spot, codes):
+    """Протокол heron: есть ли обычные корни и вход, где ответ неточный (лист просит и то и другое)."""
+    seen = {}
+    for _, _, text in blocks:
+        for args, _, _ in protocol_claims(fn, text):
+            if len(args) == len(params_of(fn)) and repr(args) not in seen:
+                value, trouble = run_with(unit, sandbox, fn, args)
+                if trouble is None and str(value) not in codes and isinstance(value, (int, float)):
+                    seen[repr(args)] = (args, value)
+    if len({a[1] for a, _ in seen.values()}) < 2:
+        have = next((f"{fn.name}{a}" for a, _ in seen.values()), "")
+        add(5, "✗", unit.file, spot, "в протоколе " + ("только один обычный корень" if seen else "нет обычных корней"),
+            ["Лист просит выяснить, что задаёт s и что функция возвращает в остальных случаях. Возьми одно и то же число и разные s, запусти и запиши оба ответа с "
+             "числами:" if not seen else f"{have} есть. Возьми то же число и другое s, чтобы увидеть, что задаёт s:"] +
+            (["    # heron(2, 3) -> ...", "    # heron(2, 1) -> ..."] if not seen else [f"    # {fn.name}({next(iter(seen.values()))[0][0]}, ...) -> ..."]),
+            "Без обычных входов по протоколу не понять, что делает функция.", kind="protocol", key=f"protocol:{fn.name}:roots")
+    elif all(abs(v - round(a[0] ** 0.5, max(int(a[1]), 0))) < 1e-9 for a, v in seen.values()):
+        add(5, "✗", unit.file, spot, "в протоколе нет входа, на котором ответ неточный",
+            [f"Лист просит найти хотя бы один вход, где ответ не совпадает с настоящим корнем, округлённым до s знаков. Попробуй s = 0 и сравни {fn.name}(x, 0) с "
+             "round(x ** 0.5, 0) для разных x."], "На таком входе видно, где функции нельзя доверять.", kind="protocol", key=f"protocol:{fn.name}:exact")
 
 
 # ------------------------------------------------ функция должна изменить сам список (или не трогать его)
@@ -23842,6 +25513,8 @@ def guard_advice(unit, sandbox, fn, cases):
     if kind is None:                            # с неправильным входом всё хорошо, а обычный отброшен: виновато условие
         kind = "type" if any(asks_type(g.test) for g in none_guards(fn)) else "neg"
     conds = list(dict.fromkeys(c for f in found for _, k, c in f if k == kind))
+    if kind in ("zero", "neg"):                 # «None, если age меньше 1»: граница - из спецификации, а не «age == 0»
+        conds = none_from_result(unit, fn, [v[0] for (_, v, want, _), ok in zip(cases, now) if want is None and not ok and len(v) == 1]) or conds
     if kind == "type":                          # тип проверяют у всех параметров, а не только у того, что в этом вызове
         bad = {types[p] for f in found for p, k, _ in f if k == "type"}
         conds = [type_guard(p, t) for p, t in types.items() if t in bad]
@@ -23903,10 +25576,12 @@ def check_sheet_tests(unit, profile):
         return
     if not tests:
         fn = funcs[0]
-        name = next((n for n in task.get("testnames", []) if fn.name.strip("_") in n), f"test_{fn.name.lstrip('_')}")
+        named = task.get("testnames", [])
+        name = next((n for n in named if fn.name.strip("_") in n), named[0] if len(named) == 1 else f"test_{fn.name.lstrip('_')}")
         sample = sheet_test_call(fn, task)
         args = ", ".join("..." for _ in params_of(fn))
-        rows = [f"    def {name}():"] + ([f"        check_equal({sample[0]}, {sample[2]!r}, \"обычный случай\")"] if sample else
+        void = void_rows(unit, fn)              # remove_negatives ничего не возвращает: сверяют сам список, а не ответ
+        rows = [f"    def {name}():"] + ([f"        {x}" for x in void] if void else [f"        check_equal({sample[0]}, {sample[2]!r}, \"обычный случай\")"] if sample else
                                          [f"        check_equal({fn.name}({args}), ..., \"обычный случай\")"])
         FOUND[:] = [f for f in FOUND if f not in mine("notests")]
         if is_empty(fn) and task.get("code_first"):                 # на листе порядок: спецификация, код, тесты
@@ -23916,7 +25591,8 @@ def check_sheet_tests(unit, profile):
                 kind="notests", key=f"notests:{unit.cell}", span=text_span(unit.file, fn.lineno, fn.name))
             return
         add(6, "✗", unit.file, fn.lineno, "тестов ещё нет, а по листу они нужны",
-            ["Дальше - функция сравнения check_equal и тест-функция. Начало у неё такое:"] + rows +
+            [("Дальше - функция сравнения check_equal и тест-функция. " + void_words(unit, fn) + ". Начало у неё такое:") if void else
+             "Дальше - функция сравнения check_equal и тест-функция. Начало у неё такое:"] + rows +
             [f"Под ней - остальные тесты, а в самом конце ячейки запуск: {name}()"],
             "Функцию считают готовой, когда её проверили тесты.", kind="notests", key=f"notests:{unit.cell}",
             span=text_span(unit.file, fn.lineno, fn.name))
@@ -23974,7 +25650,7 @@ def rule_calls(unit, task):
     lazy = {t.name for t in test_functions(unit) if t.lineno in idle}
     asked = {fn.name for fn in unit.funcs.values() for *_, line in test_answers(unit, fn) if not any(
         t.lineno <= line <= t.end_lineno for t in test_functions(unit) if t.name in lazy)}
-    early = {n for n in task.get("start") or {} if n not in asked}       # РНО3: ошибку коллеги должны найти тесты, а их ещё нет
+    early = {n for n in task.get("start") or {} if n not in asked} if not task.get("half") else set()       # РНО3: ошибку коллеги должны найти тесты, а их ещё нет
     calls = [c for c in calls if not (c.get("spec") and call_name(ast.parse(c["call"], mode="eval").body) in early)]
     return [c for c in calls if not (c.get("rule") and c.get("want") == "None" and
                                      call_name(ast.parse(c["call"], mode="eval").body) not in ready)]
@@ -24151,6 +25827,23 @@ def cond_words(node, params):
     return None
 
 
+def split_words(node, fn):
+    """words = full_name.split(), а условие про len(words): (параметр, «без слов», «длиннее 3 слов») или None."""
+    made = {t.id: a.value for a in own_statements(fn) if isinstance(a, ast.Assign) for t in a.targets if isinstance(t, ast.Name)}
+    if not (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.left, ast.Call) and call_name(node.left) == "len" and len(node.left.args) == 1 and
+            isinstance(node.left.args[0], ast.Name) and isinstance(node.comparators[0], ast.Constant) and type(node.comparators[0].value) is int):
+        return None
+    call, n = made.get(node.left.args[0].id), node.comparators[0].value
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "split" and isinstance(call.func.value, ast.Name) and
+            call.func.value.id in params_of(fn)):
+        return None
+    one, many = ("части", "частей") if call.args else ("слова", "слов")
+    count = f"{n} {one if n == 1 else many}"
+    said = {ast.Eq: f"без {many}" if n == 0 else None, ast.Gt: f"длиннее {count}", ast.Lt: f"короче {count}", ast.NotEq: f"не из {count}", ast.GtE: f"длиннее {n - 1} {one if n == 2 else many}",
+            ast.LtE: f"не длиннее {count}"}.get(type(node.ops[0]))
+    return (call.func.value.id, said) if said else None
+
+
 def none_when(fn):
     """«age1 или age2 не целое число или меньше 0» - когда функция возвращает None, по её же проверкам. Не разобрать - ""."""
     said = {}
@@ -24159,7 +25852,7 @@ def none_when(fn):
         return ""
     for g in guards:
         for part in or_parts(g.test):
-            got = cond_words(part, params_of(fn))
+            got = cond_words(part, params_of(fn)) or split_words(part, fn)
             if got is None:
                 return ""
             said.setdefault(got[1], []).append(got[0])
@@ -25266,26 +26959,27 @@ def bool_answer(unit, r, i, want):
 # функции эталона, примеры - ввод и вывод программы (без строк протокола тестов), "named" - функции, названные в самом
 # условии, "calls" - вызовы и ответы по листу (их выполняет check_sheet_calls).
 PROFILES = {
-    'lab11': {'tasks': [{'part': 1, 'n': 1, 'title': 'Сумма цифр', 'funcs': ['digit_sum'], 'runs': [{'in': ['1234'], 'out': 'Число: 1234\nСумма цифр: 10'}], 'named': ['digit_sum'], 'calls': [{'call': 'digit_sum(1234)', 'want': '10'}, {'call': 'digit_sum(0)', 'want': '0'}]}, {'part': 1, 'n': 2, 'title': 'Середина слова', 'funcs': ['middle'], 'runs': [{'in': ['программа'], 'out': 'Слово: программа\nСередина: р'}, {'in': ['Python'], 'out': 'Слово: Python\nСередина: th'}], 'named': ['middle'], 'calls': [{'call': 'middle("кот")', 'want': "'о'"}, {'call': 'middle("мама")', 'want': "'ам'"}, {'call': 'middle("я")', 'want': "'я'"}]}, {'part': 1, 'n': 3, 'title': 'Дыры в спецификации', 'funcs': ['grade_text'], 'runs': [], 'named': ['grade_text'], 'given': {'grade_text': 'def grade_text(points):\n    """\n    Переводит баллы в оценку.\n    Параметр points: баллы за экзамен\n    Результат: "отлично", "хорошо", "удовлетворительно"\n        или "неудовлетворительно"\n    """\n    if points >= 90:\n        return "отлично"\n    if points >= 75:\n        return "хорошо"\n    if points >= 50:\n        return "удовлетворительно"\n    return "неудовлетворительно"'}, 'explore': {'codes': [], 'what': 'что подал, чего ждал и что функция вернула на самом деле (или какая ошибка случилась)', 'sample': "grade_text(60) -> 'удовлетворительно'"}}, {'part': 2, 'n': 1, 'title': 'Реализуй по спецификации', 'funcs': ['count_long_words', 'raise_prices'], 'runs': [], 'named': ['count_long_words', 'raise_prices'], 'calls': [{'call': 'count_long_words("Мама мыла раму", 4)', 'want': '3'}, {'call': 'count_long_words("Я иду домой, а ты?", 6)', 'want': '1'}, {'do': 'prices = {"хлеб": 2.5, "сыр": 9.5, "кофе": 12.0}'}, {'call': 'raise_prices(prices, 10)', 'want': '1'}, {'call': 'prices', 'want': "{'хлеб': 2.75, 'сыр': 10.45, 'кофе': 13.2}"}]}, {'part': 2, 'n': 2, 'title': 'Книжная полка', 'funcs': ['parse_book', 'books_of', 'add_book'], 'runs': [{'in': ['Мастер и Маргарита; Булгаков; 1967', 'Собачье сердце; Булгаков; 1925', 'мастер и маргарита; Булгаков; 1967', 'Война и мир; Толстой; 1869', '', 'булгаков'], 'out': 'Книга: Мастер и Маргарита; Булгаков; 1967\nКнига: Собачье сердце; Булгаков; 1925\nКнига: мастер и маргарита; Булгаков; 1967\nТакая книга уже есть\nКнига: Война и мир; Толстой; 1869\nКнига: \nАвтор: булгаков\nМастер и Маргарита\nСобачье сердце'}], 'named': ['parse_book', 'books_of', 'add_book'], 'calls': [{'call': 'parse_book("Мастер и Маргарита; Булгаков; 1967")', 'want': "('Мастер и Маргарита', 'Булгаков', 1967)"}, {'do': 'books = [("Мастер и Маргарита", "Булгаков", 1967), ("Собачье сердце", "Булгаков", 1925)]'}, {'call': 'books_of(books, "булгаков")', 'want': "['Мастер и Маргарита', 'Собачье сердце']"}, {'call': 'add_book(books, ("мастер и маргарита", "Булгаков", 1967))', 'want': 'False'}, {'call': 'add_book(books, ("Война и мир", "Толстой", 1869))', 'want': 'True'}, {'call': 'len(books)', 'want': '3'}]}]},
-    'lab12': {'tasks': [{'part': 1, 'n': 1, 'title': 'Медиана', 'funcs': ['median'], 'runs': [{'in': ['5 1 3'], 'out': 'Числа через пробел: 5 1 3\nМедиана: 3.0'}, {'in': ['4 1 3 2'], 'out': 'Числа через пробел: 4 1 3 2\nМедиана: 2.5'}, {'in': [''], 'out': 'Числа через пробел: \nЧисел нет'}], 'named': ['median'], 'calls': [{'call': 'median([5, 1, 3])', 'want': '3'}, {'call': 'median([4, 1, 3, 2])', 'want': '2.5'}, {'do': 'data = [5, 1, 3]'}, {'call': 'median(data)', 'want': '3'}, {'call': 'data', 'want': '[5, 1, 3]'}]}, {'part': 1, 'n': 2, 'title': 'Большие буквы', 'funcs': ['uppercase'], 'runs': [{'in': ['мама МЫЛА Раму'], 'out': 'Слова через пробел: мама МЫЛА Раму\nСлова: МАМА МЫЛА РАМУ\nИзменилось: 2'}, {'in': ['кот, пёс!'], 'out': 'Слова через пробел: кот, пёс!\nСлова: КОТ, ПЁС!\nИзменилось: 2'}], 'named': ['uppercase'], 'calls': [{'do': 'words = ["мама", "МЫЛА", "Раму"]'}, {'call': 'uppercase(words)', 'want': '2'}, {'call': 'words', 'want': "['МАМА', 'МЫЛА', 'РАМУ']"}]}, {'part': 1, 'n': 3, 'title': 'Чужой код: heron', 'funcs': ['heron'], 'runs': [], 'named': ['heron'], 'given': {'heron': 'def heron(x, s):\n    if type(x) != float and type(x) != int:\n        return -1\n    if x < 0:\n        return -2\n    if s < 0:\n        return -3\n    y = 1\n    x1 = x\n    while abs(y - x) > 10**-s:\n        x = (y + x) / 2\n        y = x1 / x\n    return round(x, s)'}, 'explore': {'codes': ['-1', '-2', '-3'], 'what': 'что подал, что функция вернула (или что случилось) и что ты понял', 'sample': 'heron(9, 2) -> 3.0'}}, {'part': 2, 'n': 1, 'title': 'Объём коробки по спецификациям', 'funcs': ['is_vector', 'dot_product', 'cross_product', 'triple_product', 'box_volume'], 'runs': [], 'named': ['is_vector', 'dot_product', 'cross_product', 'triple_product', 'box_volume'], 'calls': [{'call': 'is_vector((1, 2, 3))', 'want': 'True'}, {'call': 'is_vector([1, 2, 3])', 'want': 'False'}, {'call': 'dot_product((1, 2, 3), (4, 5, 6))', 'want': '32'}, {'call': 'cross_product((1, 2, 3), (4, 5, 6))', 'want': '(-3, 6, -3)'}, {'call': 'triple_product((1, 2, 3), (4, 5, 6), (7, 8, 10))', 'want': '-3'}, {'call': 'box_volume((1, 2, 3), (4, 5, 6), (7, 8, 10))', 'want': '3'}, {'call': 'box_volume((1, 2, 3), (4, 5), (7, 8, 10))', 'want': 'None'}, {'call': 'is_vector((1, "2", 3))', 'want': 'False', 'spec': True}, {'call': 'dot_product((1, 2), (4, 5, 6))', 'want': 'None', 'spec': True}, {'call': 'cross_product((1, 2, 3), [4, 5, 6])', 'want': 'None', 'spec': True}, {'call': 'triple_product((1, 2, 3), (4, 5, 6), [7, 8, 10])', 'want': 'None', 'spec': True}, {'call': 'box_volume((2, 0, 0), (0, 3, 0), (0, 0, -4))', 'want': '24', 'spec': True}]}, {'part': 2, 'n': 2, 'title': 'Периметр многоугольника', 'funcs': ['parse_point', 'distance', 'perimeter'], 'runs': [{'in': ['0 0', '4 0', '4 3', '0 3', ''], 'out': 'Вершина (x y): 0 0\nВершина (x y): 4 0\nВершина (x y): 4 3\nВершина (x y): 0 3\nВершина (x y): \nПериметр: 14.00'}, {'in': ['1 1', '2 2', ''], 'out': 'Вершина (x y): 1 1\nВершина (x y): 2 2\nВершина (x y): \nЭто не многоугольник: нужно хотя бы три вершины'}], 'named': ['parse_point', 'distance', 'perimeter'], 'calls': [{'call': 'parse_point("3 4")', 'want': '(3.0, 4.0)'}, {'call': 'distance((0, 0), (3, 4))', 'want': '5.0'}, {'call': 'perimeter([(0, 0), (4, 0), (4, 3), (0, 3)])', 'want': '14.0'}]}]},
-    'lab13': {'tasks': [{'part': 1, 'n': 1, 'title': 'Разница в возрасте', 'funcs': ['age_difference'], 'runs': [], 'named': ['age_difference'], 'given': {'age_difference': 'def age_difference(age1: int, age2: int) -> int:\n    """\n    Разница в возрасте двух людей.\n\n    Сигнатура: age_difference: int, int -> int\n    Параметр age1: возраст первого человека\n    Параметр age2: возраст второго человека\n    Результат: на сколько лет старший человек старше младшего;\n        0, если они одного возраста\n    Предусловие: age1 >= 0 и age2 >= 0\n    Побочные эффекты: нет\n    """\n    return age1 - age2'}, 'bugs': 3, 'tested': ['age_difference'], 'testnames': ['test_age_difference'], 'note': True}, {'part': 1, 'n': 2, 'title': 'Сначала тесты', 'funcs': ['average'], 'runs': [], 'named': ['average'], 'bugs': 0, 'tested': ['average'], 'testnames': ['test_average'], 'negative': ['average'], 'note': True, 'start': {'average': 'def average(numbers: list) -> float:\n    """\n    Среднее арифметическое чисел списка.\n\n    Сигнатура: average: list -> float\n    Параметр numbers: список чисел (int или float)\n    Результат: сумма чисел, делённая на их количество;\n        None, если список пустой\n    Предусловие: в списке только числа\n    Побочные эффекты: нет\n    """\n    pass'}}, {'part': 1, 'n': 3, 'title': 'Сделай тестируемой', 'funcs': ['ticket_price'], 'runs': [], 'named': ['ticket_price'], 'bugs': 0, 'tested': ['ticket_price'], 'testnames': ['test_ticket_price'], 'start': {}}, {'part': 2, 'n': 1, 'title': 'Тест-драйвер для мероприятий', 'funcs': ['free_places', 'event_line', 'next_number'], 'runs': [], 'named': ['free_places', 'event_line', 'next_number'], 'given': {'free_places': 'def free_places(events: dict, room: str) -> int:\n    """\n    Сколько всего свободных мест в мероприятиях одного зала.\n\n    Сигнатура: free_places: dict, str -> int\n    Параметр events: словарь мероприятий: номер -> словарь\n        с ключами "title", "room", "max", "count"\n    Параметр room: название зала, например "A12"\n    Результат: сумма max - count по всем мероприятиям, у которых\n        "room" равно room; 0, если в зале нет мероприятий\n    Предусловие: у каждого мероприятия count <= max\n    Побочные эффекты: нет\n    """\n    free = 0\n    for number in events:\n        event = events[number]\n        if event["room"] == room:\n            free += event["max"] - event["count"]\n    return free', 'event_line': 'def event_line(number: int, event: dict) -> str:\n    """\n    Строка о мероприятии для списка.\n\n    Сигнатура: event_line: int, dict -> str\n    Параметр number: номер мероприятия\n    Параметр event: словарь с ключами "title", "room", "max", "count"\n    Результат: строка вида "101 Основы Python: 2 из 3"; если\n        свободных мест нет (count равно max), в конце строки\n        добавлено ", мест нет"\n    Предусловие: count <= max\n    Побочные эффекты: нет\n    """\n    line = f"{number} {event[\'title\']}: {event[\'count\']} из {event[\'max\']}"\n    if event["count"] > event["max"]:\n        line += ", мест нет"\n    return line', 'next_number': 'def next_number(events: dict) -> int:\n    """\n    Номер для нового мероприятия.\n\n    Сигнатура: next_number: dict -> int\n    Параметр events: словарь мероприятий, ключи: номера мероприятий\n    Результат: номер на 1 больше самого большого номера в events;\n        101, если events пустой\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    return 101 + len(events)'}, 'bugs': 3, 'tested': ['free_places', 'event_line', 'next_number'], 'testnames': [], 'note': True}]},
-    'lab14': {'tasks': [{'part': 1, 'n': 1, 'title': 'Разница в возрасте: негативные тесты', 'funcs': ['age_difference'], 'runs': [], 'named': ['age_difference'], 'calls': [{'call': 'age_difference(20, 15)', 'want': '5', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(15, 20)', 'want': '5', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(30, 30)', 'want': '0', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(0, 40)', 'want': '40', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(40, 0)', 'want': '40', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference("20", 15)', 'want': 'None', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(15, "20")', 'want': 'None', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(2.5, 5)', 'want': 'None', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(5, 2.5)', 'want': 'None', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(-1, 20)', 'want': 'None', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(20, -1)', 'want': 'None', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}], 'bugs': 0, 'tested': ['age_difference'], 'testnames': ['test_age_difference'], 'negative': ['age_difference'], 'note': True, 'start': {'age_difference': 'def age_difference(age1: int, age2: int) -> int:\n    """\n    Разница в возрасте двух людей.\n\n    Сигнатура: age_difference: int, int -> int\n    Параметр age1: возраст первого человека\n    Параметр age2: возраст второго человека\n    Результат: на сколько лет старший человек старше младшего;\n        0, если они одного возраста\n    Предусловие: age1 >= 0 и age2 >= 0\n    Побочные эффекты: нет\n    """\n    return abs(age1 - age2)'}}, {'part': 1, 'n': 2, 'title': 'Оценка по баллам', 'funcs': ['grade'], 'runs': [], 'named': ['grade'], 'given': {'grade': 'def grade(points: int) -> int:\n    """\n    Оценка за экзамен по числу баллов, как в немецком вузе.\n\n    Сигнатура: grade: int -> int\n    Параметр points: число баллов\n    Результат: 1, если баллов от 90 до 100; 2, если от 75 до 89;\n        3, если от 60 до 74; 4, если от 50 до 59; 5, если от 0\n        до 49; None, если points не целое число, меньше 0\n        или больше 100\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    if type(points) != int or points < 0:\n        return None\n    if points > 90:\n        return 1\n    if points >= 75:\n        return 2\n    if points >= 60:\n        return 3\n    if points > 50:\n        return 4\n    return 5'}, 'bugs': 4, 'tested': ['grade'], 'testnames': [], 'negative': ['grade'], 'note': True}, {'part': 1, 'n': 3, 'title': 'Побочные эффекты', 'funcs': ['remove_negatives', 'count_positive'], 'runs': [], 'named': ['remove_negatives', 'count_positive'], 'bugs': 0, 'tested': ['remove_negatives', 'count_positive'], 'testnames': [], 'negative': ['remove_negatives']}, {'part': 1, 'n': 4, 'title': 'Код от ИИ: сохранение в JSON', 'funcs': ['save_students', 'load_students'], 'runs': [], 'named': ['save_students', 'load_students'], 'bugs': 0, 'tested': ['save_students', 'load_students'], 'testnames': ['test_save_load'], 'note': True, 'start': {'save_students': 'def save_students(students: dict, filename: str) -> None:\n    """\n    Сохраняет учёт студентов в файл в формате JSON.\n\n    Сигнатура: save_students: dict, str -> None\n    Параметр students: словарь: номер студента -> его запись\n    Параметр filename: имя файла\n    Результат: нет (None)\n    Предусловие: нет\n    Побочные эффекты: файл filename записан заново\n    """\n    with open(filename, "w", encoding="utf-8") as f:\n        json.dump(students, f)', 'load_students': 'def load_students(filename: str) -> dict:\n    """\n    Загружает учёт студентов из файла, который записала save_students.\n\n    Сигнатура: load_students: str -> dict\n    Параметр filename: имя файла\n    Результат: тот же словарь, который сохранила save_students;\n        пустой словарь, если файла нет, он пустой или в нём не JSON\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    try:\n        with open(filename, "r", encoding="utf-8") as f:\n            return json.load(f)\n    except FileNotFoundError:\n        return {}'}}, {'part': 2, 'n': 1, 'title': 'Тесты для двоичного поиска', 'funcs': ['binary_search'], 'runs': [], 'named': ['binary_search'], 'given': {'binary_search': 'def binary_search(items: list, target: int) -> int:\n    """\n    Ищет число в отсортированном списке делением пополам.\n\n    Сигнатура: binary_search: list, int -> int\n    Параметр items: список целых чисел по возрастанию, без повторов\n    Параметр target: число, которое ищем\n    Результат: индекс target в items; -1, если target в items нет\n    Предусловие: items отсортирован по возрастанию, без повторов\n    Побочные эффекты: нет\n    """\n    left = 0\n    right = len(items) - 1\n    while left < right:\n        middle = (left + right) // 2\n        if items[middle] == target:\n            return middle\n        if items[middle] < target:\n            left = middle + 1\n        else:\n            right = middle - 1\n    return -1'}, 'bugs': 5, 'tested': ['binary_search'], 'testnames': [], 'note': True}, {'part': 2, 'n': 2, 'title': 'Парковка', 'funcs': ['parking_fee', 'parse_time'], 'runs': [{'in': ['2:15'], 'out': 'Время стоянки (часы:минуты): 2:15\nК оплате: 6 евро'}, {'in': ['0:20'], 'out': 'Время стоянки (часы:минуты): 0:20\nК оплате: 0 евро'}, {'in': ['abc'], 'out': 'Время стоянки (часы:минуты): abc\nНеверное время'}], 'named': ['parking_fee', 'parse_time'], 'calls': [{'call': 'parse_time("2:15")', 'want': '135'}, {'call': 'parse_time("abc")', 'want': 'None'}, {'call': 'parking_fee(135)', 'want': '6'}, {'call': 'parking_fee(20)', 'want': '0'}], 'bugs': 0, 'tested': ['parking_fee', 'parse_time'], 'testnames': [], 'negative': ['parking_fee', 'parse_time']}]},
-    'lab15': {'tasks': [{'part': 1, 'n': 1, 'title': 'Сокращённое имя', 'funcs': ['short_name'], 'runs': [], 'named': ['short_name'], 'bugs': 0, 'tested': ['short_name'], 'testnames': [], 'negative': ['short_name']}, {'part': 1, 'n': 2, 'title': 'От тестов к коду', 'funcs': ['bonus_points'], 'runs': [], 'named': ['bonus_points'], 'bugs': 0, 'tested': ['bonus_points'], 'testnames': ['test_bonus_points'], 'negative': ['bonus_points'], 'start': {}}, {'part': 1, 'n': 3, 'title': 'От кода к спецификации', 'funcs': ['judge_score'], 'runs': [], 'named': ['judge_score'], 'given': {'judge_score': 'def judge_score(scores: list) -> float:\n    if len(scores) < 3:\n        return None\n    total = sum(scores) - min(scores) - max(scores)\n    return total / (len(scores) - 2)'}, 'bugs': 0, 'tested': ['judge_score'], 'testnames': [], 'negative': ['judge_score']}, {'part': 1, 'n': 4, 'title': 'Файл от лектора: дроби', 'funcs': ['ggt', 'kuerzen', 'addieren'], 'runs': [], 'named': ['ggt', 'kuerzen', 'addieren'], 'bugs': 0, 'tested': ['ggt', 'kuerzen', 'addieren'], 'testnames': ['test__ggt', 'test_addieren', 'test_kuerzen'], 'start': {'ggt': 'def ggt(a: int, b: int) -> int:\n    """\n    Наибольший общий делитель двух целых чисел.\n\n    Signatur: ggt: int int -> int\n    Parameter a: целое число\n    Parameter b: целое число\n    Rückgabewert: наибольшее g > 0, на которое делятся и a, и b;\n        0, если a и b оба равны 0\n    Vorbedingung: Keine\n    Seiteneffekte: Keine\n    """\n    while b != 0:\n        r = a % b\n        a = b\n        b = r\n    return a', 'kuerzen': 'def kuerzen(z: int, n: int) -> tuple:\n    """\n    Сокращает дробь z/n.\n\n    Signatur: kuerzen: int int -> (int, int)\n    Parameter z: числитель\n    Parameter n: знаменатель\n    Rückgabewert: два целых числа x и y, такие что z/n = x/y,\n        у x и y нет общих делителей больше 1 и y > 0 (знак дроби\n        у числителя); None, если n равно 0\n    Vorbedingung: Keine\n    Seiteneffekte: Keine\n    """\n    pass', 'addieren': 'def addieren(z1: int, n1: int, z2: int, n2: int) -> tuple:\n    if n1 == 0 or n2 == 0:\n        return None\n    return kuerzen(z1 * n2 + z2 * n1, n1 * n2)'}}, {'part': 2, 'n': 1, 'title': 'Сделай тестируемой: счёт за свет', 'funcs': ['used_energy', 'energy_price'], 'runs': [{'in': ['1200', '1350', '1350', '1500'], 'out': 'Прошлые показания: 1200\nНовые показания: 1350\nРасход: 150 кВтч, к оплате: 52.50 евро\nВсего по всем счетам: 52.50 евро\nПрошлые показания: 1350\nНовые показания: 1500\nРасход: 150 кВтч, к оплате: 52.50 евро\nВсего по всем счетам: 105.00 евро'}], 'named': [], 'bugs': 0, 'tested': ['used_energy', 'energy_price'], 'testnames': [], 'negative': ['used_energy', 'energy_price'], 'start': {}}, {'part': 2, 'n': 2, 'title': 'Треугольник', 'funcs': ['parse_sides', 'triangle_kind'], 'runs': [{'in': ['3 4 5'], 'out': 'Стороны через пробел: 3 4 5\nТреугольник: разносторонний'}, {'in': ['1 2 3'], 'out': 'Стороны через пробел: 1 2 3\nИз таких отрезков треугольник не сложить'}, {'in': ['3 4'], 'out': 'Стороны через пробел: 3 4\nНужно три числа через пробел'}], 'named': ['parse_sides', 'triangle_kind'], 'bugs': 0, 'tested': ['parse_sides', 'triangle_kind'], 'testnames': [], 'negative': ['parse_sides', 'triangle_kind']}]},
-    'lab16': {'tasks': [{'part': 1, 'n': 1, 'title': 'Знакомство', 'funcs': [], 'runs': [{'in': [], 'out': 'Привет, меня зовут Курт. Мой возраст: 20.\nПривет, меня зовут Анна. Мой возраст: 19.\nПривет, меня зовут Курт. Мой возраст: 21.\nПривет, меня зовут Анна. Мой возраст: 19.', 'uses': {'introduce': 1, 'birthday': 2}}], 'named': [], 'classes': {'Person': {'init': ['name', 'age'], 'attrs': {'name': 'name', 'age': 'age'}, 'methods': {'introduce': {'params': [], 'returns': False, 'bool': False, 'changes': []}, 'birthday': {'params': [], 'returns': False, 'bool': False, 'changes': ['age']}}, 'str': False, 'sample': 'Person("Курт", 20)', 'about': {'name': 'имя', 'age': 'возраст', 'introduce': 'печатает приветствие: Привет, меня зовут Курт. Мой возраст: 20.', 'birthday': 'день рождения: возраст становится больше на 1'}, 'used': ['birthday', 'introduce']}}, 'objects': [{'do': 'person = Person("Лев", 30)', 'cls': 'Person'}, {'ask': 'person.name', 'why': 'Имя из скобок должно лежать в атрибуте name.', 'cls': 'Person', 'want': "'Лев'"}, {'ask': 'person.age', 'why': 'Возраст из скобок должен лежать в атрибуте age.', 'cls': 'Person', 'want': '30'}, {'shows': 'person.introduce()', 'why': 'Приветствие - как в листе, с именем и возрастом этого человека.', 'cls': 'Person', 'want': 'Привет, меня зовут Лев. Мой возраст: 30.'}, {'do': 'person.birthday()', 'move': 1, 'cls': 'Person'}, {'ask': 'person.age', 'why': 'После дня рождения возраст больше на 1. Новое число нужно записать в объект.', 'cls': 'Person', 'want': '31'}, {'shows': 'person.introduce()', 'why': 'После дня рождения приветствие показывает новый возраст.', 'cls': 'Person', 'want': 'Привет, меня зовут Лев. Мой возраст: 31.'}]}, {'part': 1, 'n': 2, 'title': 'Мероприятие', 'funcs': [], 'runs': [{'in': [], 'out': 'Концерт: свободно 5 из 5\nTrue\nКонцерт: свободно 2 из 5\nFalse\n2', 'uses': {'free_places': 0, 'book': 1}}], 'named': [], 'classes': {'Event': {'init': ['title', 'places'], 'attrs': {'title': 'title', 'places': 'places', 'booked': '0'}, 'methods': {'free_places': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'book': {'params': ['count'], 'returns': True, 'bool': True, 'changes': ['booked']}}, 'str': True, 'sample': 'Event("Концерт", 5)', 'about': {'title': 'название', 'places': 'сколько мест всего', 'booked': 'сколько мест занято', 'free_places': 'возвращает, сколько мест свободно', 'book': 'бронирует count мест и возвращает True. Если столько свободных мест нет, ничего не меняет и возвращает False', '__str__': 'печатает строку вида Концерт: свободно 5 из 5'}, 'used': ['book', 'free_places']}}, 'objects': [{'do': 'party = Event("Вечеринка", 5)', 'cls': 'Event'}, {'ask': 'party.free_places()', 'why': 'У нового мероприятия свободны все места: свободно = всего минус занято.', 'cls': 'Event', 'want': '5'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Из 5 мест просят 2 - бронь должна пройти, ответ True.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.booked', 'why': 'Бронь прошла: в booked лежит, сколько мест занято, - 2.', 'cls': 'Event', 'want': '2'}, {'ask': 'party.free_places()', 'why': 'Бронь прошла: 2 места из 5 заняты, свободно должно стать 3.', 'cls': 'Event', 'want': '3'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Свободно 3 места, просят 2 - бронь должна пройти.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.free_places()', 'why': 'Две брони по 2 места - занято 4. Новая бронь прибавляется к старой, а не заменяет её.', 'cls': 'Event', 'want': '1'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Осталось 1 место, просят 2 - бронь не проходит, ответ False.', 'cls': 'Event', 'want': 'False'}, {'ask': 'party.free_places()', 'why': 'Бронь не прошла - значит, и мест занято столько же. Сначала проверка, потом изменение.', 'cls': 'Event', 'want': '1'}, {'ask': 'party.book(1)', 'move': 1, 'why': 'Осталось 1 место и просят 1 - это ещё можно: отказ, только когда просят больше, чем есть.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.free_places()', 'why': 'Последнее место занято, свободно 0.', 'cls': 'Event', 'want': '0'}, {'shows': 'print(party)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Event', 'want': 'Вечеринка: свободно 0 из 5'}], 'program': True}, {'part': 1, 'n': 3, 'title': 'Касса', 'funcs': [], 'runs': [{'in': ['1', '4', '1', '2', '7', '0'], 'out': '1 Концерт: свободно 5 из 5\n2 Театр: свободно 3 из 3\n3 Кино: свободно 10 из 10\nНомер (0 - конец): 1\nСколько билетов: 4\nБилеты проданы.\nНомер (0 - конец): 1\nСколько билетов: 2\nСтолько мест нет.\nНомер (0 - конец): 7\nТакого мероприятия нет.\nНомер (0 - конец): 0\n1 Концерт: свободно 1 из 5\n2 Театр: свободно 3 из 3\n3 Кино: свободно 10 из 10', 'asks': [3, 4, 6, 7, 9, 11], 'uses': {'book': 5}}], 'named': [], 'classes': {'Event': {'init': ['title', 'places'], 'attrs': {'title': 'title', 'places': 'places', 'booked': '0'}, 'methods': {'free_places': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'book': {'params': ['count'], 'returns': True, 'bool': True, 'changes': ['booked']}}, 'str': True, 'sample': 'Event("Концерт", 5)', 'about': {'title': 'название', 'places': 'сколько мест всего', 'booked': 'сколько мест занято', 'free_places': 'возвращает, сколько мест свободно', 'book': 'бронирует count мест и возвращает True. Если столько свободных мест нет, ничего не меняет и возвращает False', '__str__': 'печатает строку вида Концерт: свободно 5 из 5'}, 'used': ['book']}}, 'objects': [{'do': 'party = Event("Вечеринка", 5)', 'cls': 'Event'}, {'ask': 'party.free_places()', 'why': 'У нового мероприятия свободны все места: свободно = всего минус занято.', 'cls': 'Event', 'want': '5'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Из 5 мест просят 2 - бронь должна пройти, ответ True.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.booked', 'why': 'Бронь прошла: в booked лежит, сколько мест занято, - 2.', 'cls': 'Event', 'want': '2'}, {'ask': 'party.free_places()', 'why': 'Бронь прошла: 2 места из 5 заняты, свободно должно стать 3.', 'cls': 'Event', 'want': '3'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Свободно 3 места, просят 2 - бронь должна пройти.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.free_places()', 'why': 'Две брони по 2 места - занято 4. Новая бронь прибавляется к старой, а не заменяет её.', 'cls': 'Event', 'want': '1'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Осталось 1 место, просят 2 - бронь не проходит, ответ False.', 'cls': 'Event', 'want': 'False'}, {'ask': 'party.free_places()', 'why': 'Бронь не прошла - значит, и мест занято столько же. Сначала проверка, потом изменение.', 'cls': 'Event', 'want': '1'}, {'ask': 'party.book(1)', 'move': 1, 'why': 'Осталось 1 место и просят 1 - это ещё можно: отказ, только когда просят больше, чем есть.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.free_places()', 'why': 'Последнее место занято, свободно 0.', 'cls': 'Event', 'want': '0'}, {'shows': 'print(party)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Event', 'want': 'Вечеринка: свободно 0 из 5'}], 'copied': True, 'whole_input': True}, {'part': 2, 'n': 1, 'title': 'Карты столовой', 'funcs': [], 'runs': [{'in': ['1', '3', '102', '5', '2', '102', '10', '3', '102', '5', '1', '0'], 'out': '1 - все карты, 2 - пополнить, 3 - оплатить, 0 - выход\nКоманда: 1\n101 Анна: 12 евро\n102 Борис: 3 евро\n103 Вера: 20 евро\nКоманда: 3\nНомер карты: 102\nСумма: 5\nНе хватает денег.\nКоманда: 2\nНомер карты: 102\nСумма: 10\nКарта пополнена.\nКоманда: 3\nНомер карты: 102\nСумма: 5\nОплачено.\nКоманда: 1\n101 Анна: 12 евро\n102 Борис: 8 евро\n103 Вера: 20 евро\nКоманда: 0', 'asks': [1, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 21], 'uses': {'pay': 8, 'top_up': 12}}, {'in': ['3', '105', '0'], 'out': '1 - все карты, 2 - пополнить, 3 - оплатить, 0 - выход\nКоманда: 3\nНомер карты: 105\nТакой карты нет.\nКоманда: 0', 'asks': [1, 2, 4]}], 'named': [], 'classes': {'Card': {'init': ['owner', 'balance'], 'attrs': {'owner': 'owner', 'balance': 'balance'}, 'methods': {'top_up': {'params': ['amount'], 'returns': False, 'bool': False, 'changes': ['balance']}, 'pay': {'params': ['price'], 'returns': True, 'bool': True, 'changes': ['balance']}}, 'str': True, 'sample': 'Card("Анна", 12)', 'about': {'owner': 'имя владельца', 'balance': 'сколько евро на карте', 'top_up': 'пополняет карту на amount евро', 'pay': 'оплачивает покупку и возвращает True. Если денег на карте не хватает, ничего не меняет и возвращает False', '__str__': 'печатает строку вида Анна: 12 евро'}, 'used': ['pay', 'top_up']}}, 'objects': [{'do': 'card = Card("Лев", 10)', 'cls': 'Card'}, {'ask': 'card.balance', 'why': 'Сумма из скобок должна лежать в атрибуте balance.', 'cls': 'Card', 'want': '10'}, {'do': 'card.top_up(5)', 'move': 1, 'cls': 'Card'}, {'ask': 'card.balance', 'why': 'Было 10 евро, пополнили на 5 - стало 15. Новая сумма прибавляется к старой.', 'cls': 'Card', 'want': '15'}, {'ask': 'card.pay(4)', 'move': 1, 'why': 'На карте 15 евро, покупка за 4 проходит, ответ True.', 'cls': 'Card', 'want': 'True'}, {'ask': 'card.balance', 'why': 'Покупка прошла: 15 минус 4.', 'cls': 'Card', 'want': '11'}, {'ask': 'card.pay(20)', 'move': 1, 'why': 'На карте 11 евро, покупка за 20 не проходит, ответ False.', 'cls': 'Card', 'want': 'False'}, {'ask': 'card.balance', 'why': 'Покупка не прошла - деньги остались на карте. Сначала проверка, потом изменение.', 'cls': 'Card', 'want': '11'}, {'ask': 'card.pay(11)', 'move': 1, 'why': 'На карте 11 евро и покупка за 11 - денег ровно хватает, отказа быть не должно.', 'cls': 'Card', 'want': 'True'}, {'ask': 'card.balance', 'why': 'Потратили всё, на карте 0.', 'cls': 'Card', 'want': '0'}, {'shows': 'print(card)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Card', 'want': 'Лев: 0 евро'}], 'whole_input': True}]},
-    'lab17': {'tasks': [{'part': 1, 'n': 1, 'title': 'Личные данные', 'funcs': [], 'runs': [{'in': [], 'out': 'Курт, возраст: 20\nTrue\nFalse\nFalse\nКурт 21', 'uses': {'set_age': 1, 'get_name': 4, 'get_age': 4}}], 'named': [], 'classes': {'Person': {'init': ['name', 'age'], 'attrs': {'__name': 'name', '__age': 'age'}, 'methods': {'get_name': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'get_age': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'set_age': {'params': ['age'], 'returns': True, 'bool': True, 'changes': ['__age']}}, 'str': True, 'sample': 'Person("Курт", 20)', 'about': {'__name': 'имя', '__age': 'возраст', 'get_name': 'возвращает имя', 'get_age': 'возвращает возраст', 'set_age': 'меняет возраст и возвращает True. Возраст бывает от 0 до 120: другое число метод не записывает и возвращает False', '__str__': 'печатает строку вида Курт, возраст: 20'}, 'used': ['get_age', 'get_name', 'set_age']}}, 'objects': [{'do': 'person = Person("Лев", 30)', 'cls': 'Person'}, {'ask': 'person.get_name()', 'why': 'Геттер возвращает имя, которое передали при создании.', 'cls': 'Person', 'want': "'Лев'"}, {'ask': 'person.get_age()', 'why': 'Геттер возвращает возраст, который передали при создании.', 'cls': 'Person', 'want': '30'}, {'ask': 'person.set_age(31)', 'move': 1, 'why': '31 - правильный возраст: метод записывает его и отвечает True.', 'cls': 'Person', 'want': 'True'}, {'ask': 'person.get_age()', 'why': 'После set_age(31) возраст стал 31: новое значение лежит в закрытом атрибуте.', 'cls': 'Person', 'want': '31'}, {'ask': 'person.set_age(-1)', 'move': 1, 'why': 'Возраст меньше 0 не бывает: проверка до записи, ответ False.', 'cls': 'Person', 'want': 'False'}, {'ask': 'person.set_age(121)', 'move': 1, 'why': 'По листу возраст не больше 120: проверка до записи, ответ False.', 'cls': 'Person', 'want': 'False'}, {'ask': 'person.get_age()', 'why': 'Метод отказал - значит, и возраст остался прежним. Сначала проверка, потом запись.', 'cls': 'Person', 'want': '31'}, {'ask': 'person.set_age(0)', 'move': 1, 'why': '0 - ещё правильный возраст: по листу он от 0 до 120.', 'cls': 'Person', 'want': 'True'}, {'ask': 'person.set_age(120)', 'move': 1, 'why': '120 - ещё правильный возраст: по листу он от 0 до 120.', 'cls': 'Person', 'want': 'True'}, {'shows': 'print(person)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Person', 'want': 'Лев, возраст: 120'}], 'program': True}, {'part': 1, 'n': 2, 'title': 'Электронная очередь', 'funcs': [], 'runs': [{'in': ['Anna', 'Boris', 'Vera', ''], 'out': 'Имя: Anna\nТалон 1: Anna\nИмя: Boris\nТалон 2: Boris\nИмя: Vera\nТалон 3: Vera\nИмя: \nВыдано талонов: 3', 'asks': [0, 2, 4, 6]}], 'named': [], 'classes': {'Ticket': {'init': ['name'], 'attrs': {'__number': 'Ticket.count', '__name': 'name'}, 'methods': {}, 'str': True, 'sample': 'Ticket("Anna")', 'about': {'count': 'атрибут класса: сколько талонов уже выдано', '__number': 'номер талона', '__name': 'имя посетителя', '__str__': 'печатает строку вида Талон 1: Anna'}, 'used': [], 'common': {'count': '0'}}}, 'objects': [{'do': 'first = Ticket("Лев")', 'cls': 'Ticket'}, {'shows': 'print(first)', 'why': 'Первый талон получает номер 1: сначала счётчик становится больше на 1, потом он и есть номер.', 'cls': 'Ticket', 'want': 'Талон 1: Лев'}, {'do': 'second = Ticket("Мия")', 'move': 1, 'cls': 'Ticket'}, {'shows': 'print(second)', 'why': 'Номера идут по порядку: у второго талона 2. Счётчик один на весь класс.', 'cls': 'Ticket', 'want': 'Талон 2: Мия'}, {'shows': 'print(first)', 'why': 'Номер первого талона не меняется, когда выдают второй: он лежит в самом объекте.', 'cls': 'Ticket', 'want': 'Талон 1: Лев'}, {'ask': 'Ticket.count', 'why': 'Выдано два талона. Общий счётчик лежит в самом классе.', 'cls': 'Ticket', 'want': '2'}]}, {'part': 1, 'n': 3, 'title': 'Шаги за день', 'funcs': [], 'runs': [{'in': [], 'out': '14000 шагов\nTrue\nFalse\nTrue\n20000 шагов\n6000 шагов'}], 'named': [], 'classes': {'Steps': {'init': ['count'], 'attrs': {'__count': 'count'}, 'methods': {}, 'str': True, 'sample': 'Steps(6000)', 'about': {'__count': 'число шагов', '__add__': 'новый объект Steps: шаги за два дня вместе', '__eq__': 'True, если шагов поровну, иначе False', '__lt__': 'True, если в первый день шагов меньше, иначе False', '__str__': 'печатает строку вида 6000 шагов'}, 'used': [], 'ops': ['__add__', '__eq__', '__lt__']}}, 'objects': [{'do': 'first = Steps(100)', 'cls': 'Steps'}, {'do': 'second = Steps(50)', 'cls': 'Steps'}, {'do': 'third = Steps(100)', 'cls': 'Steps'}, {'shows': 'print(first)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Steps', 'want': '100 шагов'}, {'shows': 'print(first + second)', 'why': 'Сумма - новый объект Steps, поэтому он печатается как все: с тем же словом.', 'cls': 'Steps', 'want': '150 шагов'}, {'shows': 'print(first)', 'why': 'Сложение не меняет сами объекты: в первом по-прежнему 100.', 'cls': 'Steps', 'want': '100 шагов'}, {'ask': 'first == third', 'why': 'Шагов поровну, 100 и 100, - ответ True.', 'cls': 'Steps', 'want': 'True'}, {'ask': 'first == second', 'why': '100 и 50 - не поровну, ответ False.', 'cls': 'Steps', 'want': 'False'}, {'ask': 'second < first', 'why': '50 меньше 100, ответ True.', 'cls': 'Steps', 'want': 'True'}, {'ask': 'first < second', 'why': '100 не меньше 50, ответ False.', 'cls': 'Steps', 'want': 'False'}, {'ask': 'first < third', 'why': '100 и 100: поровну - это не меньше, ответ False.', 'cls': 'Steps', 'want': 'False'}], 'program': True}, {'part': 2, 'n': 1, 'title': 'Прокат самокатов', 'funcs': [], 'runs': [{'in': ['1', '2', '2', '20', '3', '2', '2', '2', '20', '1', '0'], 'out': '1 - все самокаты, 2 - поездка, 3 - зарядка, 0 - выход\nКоманда: 1\n1 Молния: 80 %\n2 Ветер: 15 %\n3 Комета: 40 %\nКоманда: 2\nНомер самоката: 2\nМинут: 20\nЗаряда не хватит.\nКоманда: 3\nНомер самоката: 2\nСамокат заряжен.\nКоманда: 2\nНомер самоката: 2\nМинут: 20\nПоехали. Осталось заряда: 80\nКоманда: 1\n1 Молния: 80 %\n2 Ветер: 80 %\n3 Комета: 40 %\nКоманда: 0', 'asks': [1, 5, 6, 7, 9, 10, 12, 13, 14, 16, 20], 'uses': {'ride': 8, 'recharge': 11, 'get_charge': 15}}, {'in': ['2', '7', '0'], 'out': '1 - все самокаты, 2 - поездка, 3 - зарядка, 0 - выход\nКоманда: 2\nНомер самоката: 7\nТакого самоката нет.\nКоманда: 0', 'asks': [1, 2, 4]}], 'named': [], 'classes': {'Scooter': {'init': ['title', 'charge'], 'attrs': {'__title': 'title', '__charge': 'charge'}, 'methods': {'get_charge': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'ride': {'params': ['minutes'], 'returns': True, 'bool': True, 'changes': ['__charge']}, 'recharge': {'params': [], 'returns': False, 'bool': False, 'changes': ['__charge']}}, 'str': True, 'sample': 'Scooter("Молния", 80)', 'about': {'__title': 'название', '__charge': 'заряд батареи, от 0 до 100', 'get_charge': 'возвращает заряд', 'ride': 'поездка: каждая минута отнимает 1 % заряда. Возвращает True. Если заряда не хватает, ничего не меняет и возвращает False', 'recharge': 'заряжает батарею до 100 %', '__str__': 'печатает строку вида Молния: 80 %'}, 'used': ['get_charge', 'recharge', 'ride']}}, 'objects': [{'do': 'scooter = Scooter("Ракета", 30)', 'cls': 'Scooter'}, {'ask': 'scooter.get_charge()', 'why': 'Геттер возвращает заряд, который передали при создании.', 'cls': 'Scooter', 'want': '30'}, {'ask': 'scooter.ride(10)', 'move': 1, 'why': 'Заряда 30, поездка на 10 минут проходит, ответ True.', 'cls': 'Scooter', 'want': 'True'}, {'ask': 'scooter.get_charge()', 'why': 'Поездка прошла: 30 минус 10.', 'cls': 'Scooter', 'want': '20'}, {'ask': 'scooter.ride(21)', 'move': 1, 'why': 'Заряда 20, а минут 21 - поездка не проходит, ответ False.', 'cls': 'Scooter', 'want': 'False'}, {'ask': 'scooter.get_charge()', 'why': 'Поездка не прошла - заряд прежний. Сначала проверка, потом изменение.', 'cls': 'Scooter', 'want': '20'}, {'ask': 'scooter.ride(20)', 'move': 1, 'why': 'Заряда 20 и минут 20 - его ровно хватает, отказа быть не должно.', 'cls': 'Scooter', 'want': 'True'}, {'ask': 'scooter.get_charge()', 'why': 'Проехали на весь заряд, осталось 0.', 'cls': 'Scooter', 'want': '0'}, {'do': 'scooter.recharge()', 'move': 1, 'cls': 'Scooter'}, {'ask': 'scooter.get_charge()', 'why': 'Батарея была пустой, после зарядки в ней 100.', 'cls': 'Scooter', 'want': '100'}, {'ask': 'scooter.ride(40)', 'move': 1, 'why': 'Заряда 100, поездка на 40 минут проходит, ответ True.', 'cls': 'Scooter', 'want': 'True'}, {'do': 'scooter.recharge()', 'move': 1, 'cls': 'Scooter'}, {'ask': 'scooter.get_charge()', 'why': 'После зарядки ровно 100: к старому заряду ничего не прибавляют, его заменяют.', 'cls': 'Scooter', 'want': '100'}, {'shows': 'print(scooter)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Scooter', 'want': 'Ракета: 100 %'}], 'whole_input': True}]},
-    'lab18': {'tasks': [{'part': 1, 'n': 1, 'title': 'Студент', 'funcs': [], 'runs': [{'in': [], 'out': 'Курт, возраст: 20\nАнна, возраст: 19, номер: 1024\nTrue\nАнна, возраст: 20, номер: 1024\nАнна 1024', 'uses': {'get_number': 4}}], 'named': [], 'classes': {'Student': {'init': ['name', 'age', 'number'], 'attrs': {'__number': 'number'}, 'methods': {'get_number': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Student("Анна", 19, 1024)', 'about': {'__number': 'номер студенческого билета', 'get_number': 'возвращает номер', '__str__': 'печатает строку вида Анна, возраст: 19, номер: 1024'}, 'used': ['get_number'], 'parent': 'Person', 'up': ['name', 'age']}}, 'objects': [{'do': 'student = Student("Лев", 30, 77)', 'cls': 'Student'}, {'ask': 'student.get_number()', 'why': 'Номер, который передали при создании, лежит в закрытом атрибуте наследника.', 'cls': 'Student', 'want': '77'}, {'ask': 'student.get_name()', 'why': 'Имя записывает родитель: super().__init__ передаёт ему имя и возраст.', 'cls': 'Student', 'want': "'Лев'"}, {'ask': 'student.get_age()', 'why': 'Возраст записывает родитель: super().__init__ передаёт ему имя и возраст, в этом порядке.', 'cls': 'Student', 'want': '30'}, {'ask': 'student.set_age(121)', 'move': 1, 'why': 'Проверка возраста досталась от Person: 121 она не пропускает.', 'cls': 'Student', 'want': 'False'}, {'ask': 'student.set_age(31)', 'move': 1, 'why': 'Проверка возраста досталась от Person: 31 - правильный возраст.', 'cls': 'Student', 'want': 'True'}, {'ask': 'student.get_age()', 'why': 'После set_age(31) возраст стал 31.', 'cls': 'Student', 'want': '31'}, {'shows': 'print(student)', 'why': 'Строка из Person и ещё номер. Сверь её с листом буква в букву.', 'cls': 'Student', 'want': 'Лев, возраст: 31, номер: 77'}], 'given_classes': {'Person': 'class Person:\n    def __init__(self, name, age):\n        self.__name = name\n        self.__age = age\n\n    def get_name(self):\n        return self.__name\n\n    def get_age(self):\n        return self.__age\n\n    def set_age(self, age):\n        if age < 0 or age > 120:\n            return False\n        self.__age = age\n        return True\n\n    def __str__(self):\n        return f"{self.__name}, возраст: {self.__age}"'}, 'keep_class': True, 'program': True}, {'part': 1, 'n': 2, 'title': 'Фигуры', 'funcs': [], 'runs': [{'in': [], 'out': 'Прямоугольник 3 x 4\nПлощадь: 12\nПериметр: 14\nКвадрат со стороной 5\nПлощадь: 25\nПериметр: 20\nПрямоугольник 10 x 2\nПлощадь: 20\nПериметр: 24\nОбщая площадь: 57', 'uses': {'area': 1, 'perimeter': 2}}], 'named': [], 'classes': {'Rectangle': {'init': ['width', 'height'], 'attrs': {'__width': 'width', '__height': 'height'}, 'methods': {'get_width': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'area': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'perimeter': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Rectangle(3, 4)', 'about': {'__width': 'ширина', '__height': 'высота; оба числа передают при создании: Rectangle(3, 4)', 'get_width': 'возвращает ширину', 'area': 'возвращает площадь: ширина, умноженная на высоту', 'perimeter': 'возвращает периметр: сумму длин всех четырёх сторон', '__str__': 'печатает строку вида Прямоугольник 3 x 4'}, 'used': ['area', 'perimeter']}, 'Square': {'init': ['side'], 'attrs': {}, 'methods': {}, 'str': True, 'sample': 'Square(5)', 'about': {'__init__': 'при создании передают одно число, длину стороны', '__str__': 'печатает строку вида Квадрат со стороной 5'}, 'used': [], 'parent': 'Rectangle', 'up': ['side', 'side']}}, 'objects': [{'do': 'figure = Rectangle(2, 5)', 'cls': 'Rectangle'}, {'ask': 'figure.get_width()', 'why': 'Первое число в скобках - ширина.', 'cls': 'Rectangle', 'want': '2'}, {'ask': 'figure.area()', 'why': 'Площадь - ширина, умноженная на высоту: 2 * 5.', 'cls': 'Rectangle', 'want': '10'}, {'ask': 'figure.perimeter()', 'why': 'Периметр - сумма всех четырёх сторон: 2 + 5 + 2 + 5.', 'cls': 'Rectangle', 'want': '14'}, {'shows': 'print(figure)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Rectangle', 'want': 'Прямоугольник 2 x 5'}, {'do': 'square = Square(6)', 'cls': 'Square'}, {'ask': 'square.get_width()', 'why': 'Ширина квадрата - его сторона. Её записывает родитель: super().__init__ передаёт ему ширину и высоту.', 'cls': 'Square', 'want': '6'}, {'ask': 'square.area()', 'why': 'Сторона 6: и ширина, и высота у квадрата по 6, площадь 6 * 6. Считает её родитель.', 'cls': 'Square', 'want': '36'}, {'ask': 'square.perimeter()', 'why': 'Четыре стороны по 6. Считает периметр родитель.', 'cls': 'Square', 'want': '24'}, {'shows': 'print(square)', 'why': 'У квадрата свой __str__. Сверь строку с листом буква в букву.', 'cls': 'Square', 'want': 'Квадрат со стороной 6'}]}, {'part': 1, 'n': 3, 'title': 'Автобус', 'funcs': [], 'runs': [], 'named': [], 'classes': {}, 'objects': [{'do': 'bus = Bus(10)', 'cls': 'Bus'}, {'ask': 'bus.enter(4)', 'move': 1, 'why': 'В автобусе 10 мест, входят 4 - места хватает, ответ True.', 'cls': 'Bus', 'want': 'True'}, {'ask': 'bus.get_people()', 'why': 'Вошли 4 - в автобусе 4 пассажира.', 'cls': 'Bus', 'want': '4'}, {'ask': 'bus.enter(7)', 'move': 1, 'why': 'Свободно 6 мест, а хотят войти 7 - ответ False.', 'cls': 'Bus', 'want': 'False'}, {'ask': 'bus.get_people()', 'why': 'Метод отказал, значит, никто не вошёл: пассажиров столько же. Сначала проверка, потом изменение.', 'cls': 'Bus', 'want': '4'}, {'ask': 'bus.enter(6)', 'move': 1, 'why': 'Свободно 6 мест, хотят войти 6 - это ещё можно: отказ, только когда мест не хватает.', 'cls': 'Bus', 'want': 'True'}, {'ask': 'bus.get_people()', 'why': 'Автобус полный: 10 пассажиров.', 'cls': 'Bus', 'want': '10'}, {'ask': 'bus.leave(3)', 'move': 1, 'why': 'В автобусе 10 человек, выходят 3 - ответ True.', 'cls': 'Bus', 'want': 'True'}, {'ask': 'bus.get_people()', 'why': 'Вышли 3 из 10 - осталось 7.', 'cls': 'Bus', 'want': '7'}, {'ask': 'bus.leave(8)', 'move': 1, 'why': 'В автобусе 7 человек, 8 выйти не могут - ответ False.', 'cls': 'Bus', 'want': 'False'}, {'ask': 'bus.get_people()', 'why': 'Метод отказал, значит, никто не вышел: по-прежнему 7.', 'cls': 'Bus', 'want': '7'}, {'ask': 'bus.leave(7)', 'move': 1, 'why': 'Выходят все 7 - это можно, ответ True.', 'cls': 'Bus', 'want': 'True'}, {'ask': 'bus.get_people()', 'why': 'Вышли все, автобус пустой.', 'cls': 'Bus', 'want': '0'}], 'given_classes': {'Bus': 'class Bus:\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        """\n        Показывает, сколько пассажиров в автобусе.\n\n        Сигнатура: get_people: -> int\n        Результат: число пассажиров\n        Предусловие: нет\n        Побочные эффекты: нет\n        """\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        """\n        Впускает пассажиров.\n\n        Сигнатура: enter: int -> bool\n        Параметр count: сколько человек хотят войти\n        Результат: True, если вошли все; False, если столько\n            свободных мест нет\n        Предусловие: count > 0\n        Побочные эффекты: при True пассажиров становится больше\n            на count, при False их число не меняется\n        """\n        self.__people = self.__people + count\n        if self.__people > self.__places:\n            return False\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True'}, 'class_tests': {'cls': 'Bus', 'test': 'test_bus', 'getter': 'get_people', 'object': 'bus = Bus(10)', 'methods': ['enter', 'leave'], 'bug': 'enter', 'docs': ['Bus', 'leave'], 'right': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'wrong': {'enter': {'answer_yes': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return None\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'state_yes': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'answer_no': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return True\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'state_no': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        self.__people = self.__people + count\n        if self.__people > self.__places:\n            return False\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'edge': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count >= self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n'}, 'leave': {'answer_yes': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return None\n', 'state_yes': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        return True\n', 'answer_no': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return True\n        self.__people = self.__people - count\n        return True\n', 'state_no': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        self.__people = self.__people - count\n        if self.__people < 0:\n            return False\n        return True\n', 'edge': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count >= self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n'}}, 'steps': [['bus.enter(4)', 'True']], 'samples': {'enter': {'yes': 'bus.enter(4)', 'no': 'bus.enter(20)'}, 'leave': {'yes': 'bus.leave(1)', 'no': 'bus.leave(20)'}}, 'words': {'enter': {'yes': 'места хватает', 'no': 'мест не хватает', 'edge': 'заняты ровно все места'}, 'leave': {'yes': 'пассажиры выходят', 'no': 'столько пассажиров нет', 'edge': 'вышли ровно все'}}}, 'bugs': 0}, {'part': 2, 'n': 1, 'title': 'Посылки', 'funcs': [], 'runs': [{'in': ['1', '2', 'Vera', '5', '12', '1', '0'], 'out': '1 - все посылки, 2 - новая посылка, 0 - выход\nКоманда: 1\n1 Анна, 3 кг\nЦена: 6\n2 Борис, 2 кг, срочно за 24 ч\nЦена: 14\nВсего: 20\nКоманда: 2\nКому: Vera\nВес, кг: 5\nЗа сколько часов (0 - не срочно): 12\nЗаписана посылка 3\nКоманда: 1\n1 Анна, 3 кг\nЦена: 6\n2 Борис, 2 кг, срочно за 24 ч\nЦена: 14\n3 Vera, 5 кг, срочно за 12 ч\nЦена: 20\nВсего: 40\nКоманда: 0', 'asks': [1, 7, 8, 9, 10, 12, 20], 'uses': {'cost': 3}}, {'in': ['2', 'Lev', '1', '0', '1', '0'], 'out': '1 - все посылки, 2 - новая посылка, 0 - выход\nКоманда: 2\nКому: Lev\nВес, кг: 1\nЗа сколько часов (0 - не срочно): 0\nЗаписана посылка 3\nКоманда: 1\n1 Анна, 3 кг\nЦена: 6\n2 Борис, 2 кг, срочно за 24 ч\nЦена: 14\n3 Lev, 1 кг\nЦена: 2\nВсего: 22\nКоманда: 0', 'asks': [1, 2, 3, 4, 6, 14], 'uses': {'cost': 8}}], 'named': [], 'classes': {'Parcel': {'init': ['name', 'weight'], 'attrs': {'__name': 'name', '__weight': 'weight'}, 'methods': {'cost': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Parcel("Анна", 3)', 'about': {'__name': 'кому посылка', '__weight': 'вес в килограммах; при создании передают имя и вес: Parcel("Анна", 3)', 'cost': 'возвращает цену: 2 евро за каждый килограмм', '__str__': 'печатает строку вида Анна, 3 кг'}, 'used': ['cost']}, 'ExpressParcel': {'init': ['name', 'weight', 'hours'], 'attrs': {'__hours': 'hours'}, 'methods': {'cost': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'ExpressParcel("Борис", 2, 24)', 'about': {'__hours': 'за сколько часов доставят; при создании передают имя, вес и часы: ExpressParcel("Борис", 2, 24)', 'cost': 'возвращает цену обычной посылки и ещё 10 евро', '__str__': 'печатает строку вида Борис, 2 кг, срочно за 24 ч'}, 'used': ['cost'], 'parent': 'Parcel', 'up': ['name', 'weight']}}, 'objects': [{'do': 'parcel = Parcel("Лев", 4)', 'cls': 'Parcel'}, {'ask': 'parcel.cost()', 'why': 'Каждый килограмм стоит 2 евро: 4 * 2.', 'cls': 'Parcel', 'want': '8'}, {'shows': 'print(parcel)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Parcel', 'want': 'Лев, 4 кг'}, {'do': 'express = ExpressParcel("Мия", 4, 5)', 'cls': 'ExpressParcel'}, {'ask': 'express.cost()', 'why': 'Обычная посылка в 4 кг стоит 8 евро, срочная - на 10 евро дороже.', 'cls': 'ExpressParcel', 'want': '18'}, {'shows': 'print(express)', 'why': 'Строка обычной посылки и ещё срок. Сверь её с листом буква в букву.', 'cls': 'ExpressParcel', 'want': 'Мия, 4 кг, срочно за 5 ч'}], 'whole_input': True}]},
-    'lab19': {'tasks': [{'part': 1, 'n': 1, 'title': 'Плейлист', 'funcs': [], 'runs': [{'in': [], 'out': 'Песен: 3\nImagine, 183 с\nYesterday, 125 с\nHappy, 233 с\nВсего секунд: 541', 'uses': {'add': 0, 'total': 4}}], 'named': [], 'classes': {'Song': {'init': ['title', 'seconds'], 'attrs': {'__title': 'title', '__seconds': 'seconds'}, 'methods': {'get_seconds': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Song("Imagine", 183)', 'about': {'__title': 'название', '__seconds': 'длина в секундах; оба значения передают при создании: Song("Imagine", 183)', 'get_seconds': 'возвращает длину', '__str__': 'печатает строку вида Imagine, 183 с'}, 'used': []}, 'Playlist': {'init': [], 'attrs': {'__songs': '[]'}, 'methods': {'add': {'params': ['song'], 'returns': False, 'bool': False, 'changes': []}, 'total': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Playlist()', 'about': {'__songs': 'песни; в новом плейлисте их нет: Playlist()', 'add': 'добавляет песню в конец', 'total': 'возвращает длину всех песен вместе, в секундах', '__str__': 'печатает, сколько песен, а под этим — каждую песню с новой строки'}, 'used': ['add', 'total']}}, 'objects': [{'do': 'song = Song("Лето", 60)', 'cls': 'Song'}, {'ask': 'song.get_seconds()', 'why': 'Геттер возвращает длину, которую передали при создании.', 'cls': 'Song', 'want': '60'}, {'shows': 'print(song)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Song', 'want': 'Лето, 60 с'}, {'do': 'mix = Playlist()', 'cls': 'Playlist'}, {'ask': 'mix.total()', 'why': 'В новом плейлисте песен нет, их общая длина 0.', 'cls': 'Playlist', 'want': '0'}, {'shows': 'print(mix)', 'why': 'Плейлист пустой: песен 0, и под числом ничего нет.', 'cls': 'Playlist', 'want': 'Песен: 0'}, {'do': 'mix.add(Song("Лето", 60))', 'move': 1, 'cls': 'Playlist'}, {'ask': 'mix.total()', 'why': 'Добавили одну песню на 60 секунд.', 'cls': 'Playlist', 'want': '60'}, {'do': 'mix.add(Song("Снег", 45))', 'move': 1, 'cls': 'Playlist'}, {'ask': 'mix.total()', 'why': 'Песен две: 60 и ещё 45 секунд. Складывают длину всех песен.', 'cls': 'Playlist', 'want': '105'}, {'shows': 'print(mix)', 'why': 'Сначала число песен, под ним каждая песня с новой строки. Сверь текст с листом буква в букву.', 'cls': 'Playlist', 'want': 'Песен: 2\nЛето, 60 с\nСнег, 45 с'}, {'do': 'other = Playlist()', 'cls': 'Playlist'}, {'ask': 'other.total()', 'why': 'Это другой плейлист, он только что создан. Чужих песен в нём быть не должно.', 'cls': 'Playlist', 'want': '0'}], 'program': True}, {'part': 1, 'n': 2, 'title': 'Мастермайнд', 'funcs': ['score'], 'runs': [{'in': ['красный желтый красный зеленый', 'зеленый зеленый оранжевый красный', 'зеленый красный синий зеленый'], 'out': 'Твои 4 цвета через пробел: красный желтый красный зеленый\nЧёрных: 1 белых: 1\nТвои 4 цвета через пробел: зеленый зеленый оранжевый красный\nЧёрных: 1 белых: 2\nТвои 4 цвета через пробел: зеленый красный синий зеленый\nЧёрных: 4 белых: 0\nУгадано! Попыток: 3', 'seed': 1500, 'random': ["colors = ['красный', 'желтый', 'зеленый', 'синий', 'розовый', 'оранжевый']", 'secret = []', 'for i in range(4):\n    secret.append(random.choice(colors))']}], 'named': ['score'], 'classes': {'Game': {'init': ['secret'], 'attrs': {'__secret': 'secret', '__attempts': '0'}, 'methods': {'get_attempts': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'guess': {'params': ['colors'], 'returns': True, 'bool': False, 'changes': ['__attempts']}}, 'str': False, 'sample': 'Game(secret)', 'about': {'__secret': 'загаданные цвета, список из четырёх слов; его передают при создании: Game(["синий", "синий", "красный", "желтый"])', '__attempts': 'сколько было попыток, у новой игры 0', 'get_attempts': 'возвращает число попыток', 'guess': 'одна попытка: принимает список из четырёх цветов и возвращает чёрные и белые, как score'}, 'used': ['get_attempts', 'guess']}}, 'objects': [{'do': 'game = Game(["синий", "синий", "красный", "желтый"])', 'cls': 'Game'}, {'ask': 'game.get_attempts()', 'why': 'Игра только что создана, попыток ещё не было.', 'cls': 'Game', 'want': '0'}, {'ask': 'game.guess(["синий", "красный", "зеленый", "желтый"])', 'move': 1, 'why': 'Первый синий и желтый стоят на своих местах - это 2 чёрных. Красный есть, но не на месте - 1 белый. Считает это score.', 'cls': 'Game', 'want': '(2, 1)'}, {'ask': 'game.get_attempts()', 'why': 'Была одна попытка. Её считает метод guess.', 'cls': 'Game', 'want': '1'}, {'ask': 'game.guess(["синий", "синий", "красный", "желтый"])', 'move': 1, 'why': 'Все четыре цвета на своих местах: 4 чёрных, 0 белых.', 'cls': 'Game', 'want': '(4, 0)'}, {'ask': 'game.get_attempts()', 'why': 'Попыток уже две: каждый вызов guess прибавляет одну.', 'cls': 'Game', 'want': '2'}], 'program': True, 'own_tests': {'cls': 'Game', 'test': 'test_game', 'object': 'game = Game(["красный", "желтый", "красный", "зеленый"])', 'docs': ['guess'], 'first': 'check_equal(game.guess(["синий", "синий", "синий", "синий"]), (0, 0), "ничего не угадано")', 'right': 'class Game:\n\n    def __init__(self, secret):\n        self.__secret = secret\n        self.__attempts = 0\n\n    def get_attempts(self):\n        return self.__attempts\n\n    def guess(self, colors):\n        self.__attempts = self.__attempts + 1\n        return score(self.__secret, colors)\n', 'wrong': [{'code': 'class Game:\n\n    def __init__(self, secret):\n        self.__secret = secret\n        self.__attempts = 0\n\n    def get_attempts(self):\n        return self.__attempts\n\n    def guess(self, colors):\n        self.__attempts = self.__attempts + 1\n        score(self.__secret, colors)\n', 'title': 'ответ guess никто не проверяет', 'say': 'guess возвращает два числа: чёрные и белые. Сравни их с парой в круглых скобках:', 'sample': 'check_equal(game.guess({all}), (4, 0), "всё угадано")'}, {'code': 'class Game:\n\n    def __init__(self, secret):\n        self.__secret = secret\n        self.__attempts = 0\n\n    def get_attempts(self):\n        return self.__attempts\n\n    def guess(self, colors):\n        return score(self.__secret, colors)\n', 'title': 'число попыток никто не проверяет', 'say': 'guess не только отвечает, но и считает попытку. В конце теста спроси, сколько их было:', 'sample': 'check_equal(game.get_attempts(), {n}, "сколько было попыток")'}, {'code': 'class Game:\n\n    def __init__(self, secret):\n        self.__secret = secret\n        self.__attempts = 0\n\n    def get_attempts(self):\n        return self.__attempts\n\n    def guess(self, colors):\n        self.__attempts = self.__attempts + 1\n        return 0, 0\n', 'title': 'в тестах нет случая, когда цвета угаданы', 'say': 'Сейчас все попытки в тесте мимо. Добавь такую, где цвета верны:', 'sample': 'check_equal(game.guess({all}), (4, 0), "всё угадано")'}, {'code': 'class Game:\n\n    def __init__(self, secret):\n        self.__secret = secret\n        self.__attempts = 0\n\n    def get_attempts(self):\n        return self.__attempts\n\n    def guess(self, colors):\n        self.__attempts = self.__attempts + 1\n        return 4, 0\n', 'title': 'в тестах нет случая, когда цвета не угаданы', 'say': 'Сейчас в тесте угадано всё. Добавь попытку мимо:', 'sample': 'check_equal(game.guess({none}), (0, 0), "ничего не угадано")'}, {'code': 'class Game:\n\n    def __init__(self, secret):\n        self.__secret = secret\n        self.__attempts = 0\n\n    def get_attempts(self):\n        return self.__attempts\n\n    def guess(self, colors):\n        self.__attempts = self.__attempts + 1\n        black, white = score(self.__secret, colors)\n        return white, black\n', 'title': 'тесты не заметят, если чёрные и белые перепутать', 'say': 'Нужна попытка, где чёрных и белых не поровну:', 'sample': 'check_equal(game.guess({all}), (4, 0), "всё угадано")'}]}, 'ready': ['score', 'check_equal'], 'ready_calls': {'score': {'code': 'def score(secret, guess):\n    black = 0\n    for i in range(4):\n        if secret[i] == guess[i]:\n            black = black + 1\n    rest = secret.copy()\n    same = 0\n    for color in guess:\n        if color in rest:\n            rest.remove(color)\n            same = same + 1\n    return (black, same - black)', 'calls': ["score(['a', 'b', 'c', 'd'], ['a', 'b', 'c', 'd'])", "score(['a', 'b', 'c', 'd'], ['d', 'c', 'b', 'a'])", "score(['a', 'b', 'c', 'd'], ['a', 'b', 'a', 'b'])", "score(['a', 'b', 'c', 'd'], ['b', 'b', 'a', 'x'])", "score(['a', 'b', 'c', 'd'], ['x', 'x', 'x', 'x'])", "score(['a', 'a', 'b', 'b'], ['a', 'b', 'c', 'd'])", "score(['a', 'a', 'b', 'b'], ['d', 'c', 'b', 'a'])", "score(['a', 'a', 'b', 'b'], ['a', 'b', 'a', 'b'])", "score(['a', 'a', 'b', 'b'], ['b', 'b', 'a', 'x'])", "score(['a', 'a', 'b', 'b'], ['x', 'x', 'x', 'x'])", "score(['a', 'a', 'a', 'a'], ['a', 'b', 'c', 'd'])", "score(['a', 'a', 'a', 'a'], ['d', 'c', 'b', 'a'])", "score(['a', 'a', 'a', 'a'], ['a', 'b', 'a', 'b'])", "score(['a', 'a', 'a', 'a'], ['b', 'b', 'a', 'x'])", "score(['a', 'a', 'a', 'a'], ['x', 'x', 'x', 'x'])"]}}, 'bugs': 0}, {'part': 1, 'n': 3, 'title': 'Плейлист на завтра', 'funcs': ['load_playlist', 'save_playlist'], 'runs': [{'in': ['Imagine', '183'], 'out': 'Файла songs.pkl нет, плейлист пустой\nПесен: 0\nНазвание: Imagine\nСекунд: 183\nДобавлено, всего секунд: 183', 'asks': [2, 3], 'uses': {'add': 4, 'total': 4}, 'name': 'запуск 1'}, {'in': ['Happy', '233'], 'out': 'Песен: 1\nImagine, 183 с\nНазвание: Happy\nСекунд: 233\nДобавлено, всего секунд: 416', 'asks': [2, 3], 'uses': {'add': 4, 'total': 4}, 'name': 'запуск 2', 'again': True}], 'named': ['load_playlist', 'save_playlist'], 'classes': {'Song': {'init': ['title', 'seconds'], 'attrs': {'__title': 'title', '__seconds': 'seconds'}, 'methods': {'get_seconds': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Song(title, seconds)', 'about': {'__title': 'название', '__seconds': 'длина в секундах; оба значения передают при создании: Song("Imagine", 183)', 'get_seconds': 'возвращает длину', '__str__': 'печатает строку вида Imagine, 183 с'}, 'used': []}, 'Playlist': {'init': [], 'attrs': {'__songs': '[]'}, 'methods': {'add': {'params': ['song'], 'returns': False, 'bool': False, 'changes': []}, 'total': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Playlist()', 'about': {'__songs': 'песни; в новом плейлисте их нет: Playlist()', 'add': 'добавляет песню в конец', 'total': 'возвращает длину всех песен вместе, в секундах', '__str__': 'печатает, сколько песен, а под этим — каждую песню с новой строки'}, 'used': ['add', 'total']}}, 'objects': [{'do': 'song = Song("Лето", 60)', 'cls': 'Song'}, {'ask': 'song.get_seconds()', 'why': 'Геттер возвращает длину, которую передали при создании.', 'cls': 'Song', 'want': '60'}, {'shows': 'print(song)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Song', 'want': 'Лето, 60 с'}, {'do': 'mix = Playlist()', 'cls': 'Playlist'}, {'ask': 'mix.total()', 'why': 'В новом плейлисте песен нет, их общая длина 0.', 'cls': 'Playlist', 'want': '0'}, {'shows': 'print(mix)', 'why': 'Плейлист пустой: песен 0, и под числом ничего нет.', 'cls': 'Playlist', 'want': 'Песен: 0'}, {'do': 'mix.add(Song("Лето", 60))', 'move': 1, 'cls': 'Playlist'}, {'ask': 'mix.total()', 'why': 'Добавили одну песню на 60 секунд.', 'cls': 'Playlist', 'want': '60'}, {'do': 'mix.add(Song("Снег", 45))', 'move': 1, 'cls': 'Playlist'}, {'ask': 'mix.total()', 'why': 'Песен две: 60 и ещё 45 секунд. Складывают длину всех песен.', 'cls': 'Playlist', 'want': '105'}, {'shows': 'print(mix)', 'why': 'Сначала число песен, под ним каждая песня с новой строки. Сверь текст с листом буква в букву.', 'cls': 'Playlist', 'want': 'Песен: 2\nЛето, 60 с\nСнег, 45 с'}, {'do': 'other = Playlist()', 'cls': 'Playlist'}, {'ask': 'other.total()', 'why': 'Это другой плейлист, он только что создан. Чужих песен в нём быть не должно.', 'cls': 'Playlist', 'want': '0'}], 'copied': True, 'extra': [{'what': 'файл songs.pkl испорчен', 'why': 'По листу: если прочитать файл нельзя, программа сообщает об этом и начинает с пустого плейлиста.', 'runs': [{'in': ['Yesterday', '125'], 'need': ['Файл songs.pkl не читается, плейлист пустой', 'Песен: 0', 'Добавлено, всего секунд: 125']}], 'files': {'songs.pkl': 'здесь был другой текст'}}], 'data': 'songs.pkl'}, {'part': 2, 'n': 1, 'title': 'Камера хранения', 'funcs': ['load_storage', 'save_storage', 'read_int'], 'runs': [{'in': ['2', 'Anna', 'пять', '5', '2', 'Boris', '12', '1', '0'], 'out': '1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 2\nЧья вещь: Anna\nВес, кг: пять\nНужно целое число\nВес, кг: 5\nЖетон номер 1\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 2\nЧья вещь: Boris\nВес, кг: 12\nЖетон номер 2\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 1\nЗанято мест: 2 из 3\n1. Anna, 5 кг\n2. Boris, 12 кг\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 0', 'name': 'запуск 1'}, {'in': ['3', '1', '3', '1', '2', 'Vera', '3', '1', '0'], 'out': '1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 3\nНомер жетона: 1\nЗабрали: Anna, 5 кг\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 3\nНомер жетона: 1\nТакого жетона нет\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 2\nЧья вещь: Vera\nВес, кг: 3\nЖетон номер 3\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 1\nЗанято мест: 2 из 3\n2. Boris, 12 кг\n3. Vera, 3 кг\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 0', 'name': 'запуск 2', 'again': True}], 'named': [], 'named_classes': {'Bag': 'вещь', 'Storage': 'камера хранения'}, 'acts': {'Storage': 'Камеру просят о трёх вещах: показать, что в ней хранится, принять вещь и отдать вещь по номеру жетона.'}, 'shut': True, 'pure': True, 'extra': [{'what': 'сдают четвёртую вещь, а мест три', 'why': 'По листу: если мест не осталось, программа сообщает «Мест нет».', 'runs': [{'in': ['2', 'Anna', '5', '2', 'Boris', '12', '2', 'Vera', '3', '2', 'Lev', '7', '0'], 'need': ['Жетон номер 3', 'Мест нет'], 'never': ['Жетон номер 4']}]}, {'what': 'забрали последнюю вещь и сдали новую', 'why': 'По листу номера жетонов не повторяются, даже если вещь уже забрали. Номер 2 уже был.', 'runs': [{'in': ['2', 'Anna', '5', '2', 'Boris', '12', '3', '2', '2', 'Vera', '3', '0'], 'need': ['Забрали: Boris, 12 кг', 'Жетон номер 3']}]}, {'what': 'вещь забрали и программу перезапустили', 'why': 'Когда вещь забрали, данные изменились, и их тоже нужно сохранить.', 'runs': [{'in': ['2', 'Anna', '5', '2', 'Boris', '12', '3', '2', '0'], 'need': ['Забрали: Boris, 12 кг']}, {'in': ['1', '0'], 'need': ['Занято мест: 1 из 3', '1. Anna, 5 кг'], 'never': ['2. Boris, 12 кг']}]}, {'what': 'вместо номера жетона ввели слово', 'why': 'По листу программа не падает, если вместо числа ввели слово.', 'runs': [{'in': ['3', 'два', '2', '0'], 'need': []}]}, {'what': 'файл bags.pkl испорчен', 'why': 'По листу: про испорченный файл программа сообщает «Файл испорчен, камера пустая» и работает дальше.', 'runs': [{'in': ['1', '0'], 'need': ['Файл испорчен, камера пустая', 'Занято мест: 0 из 3']}], 'files': {'bags.pkl': 'испорчено'}}], 'data': 'bags.pkl'}]},
-    'rno2': {'tasks': [{'part': 1, 'n': 2, 'title': 'Новый прайс', 'funcs': ['discounted'], 'runs': [{'in': [], 'out': 'Новые цены: [75.0, 30.0, 1]\nСтарые цены: [100, 40, 1.2]'}], 'named': ['discounted']}, {'part': 1, 'n': 3, 'title': 'Зачисление из PL3', 'funcs': ['next_number', 'enroll'], 'runs': [{'in': [], 'out': "1001\n1002\nNone\n{1001: {'name': 'Анна Вебер', 'gender': 'female'}, 1002: {'name': 'Борис Клейн', 'gender': 'male'}}"}], 'named': ['next_number', 'enroll']}, {'part': 1, 'n': 4, 'title': 'Возраст по имени', 'funcs': ['guess_age'], 'runs': [{'in': [], 'out': 'anna: 50\nqzxwvk: возраст неизвестен'}], 'named': ['guess_age']}, {'part': 2, 'n': 5, 'title': 'Удали лишнее', 'funcs': ['read_int', 'free_copies', 'menu_give'], 'runs': [{'in': ['1', '7', '1', '7', '1', '7', '2', '0'], 'out': '1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВыдано, осталось: 1\n1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВыдано, осталось: 0\n1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВсе экземпляры выданы\n1 - выдать | 0 - выход\nВыбор: 2\nНет такого пункта\n1 - выдать | 0 - выход\nВыбор: 0\nДо свидания'}], 'named': ['read_int', 'free_copies', 'menu_give']}, {'part': 2, 'n': 6, 'title': 'Оценка от 1.0 до 5.0', 'funcs': ['add_grade'], 'runs': [{'in': [], 'out': "False\nTrue\nTrue\nFalse\n{'Физика': 1.0, 'Химия': 5.0}"}], 'named': ['add_grade']}, {'part': 2, 'n': 7, 'title': 'Город по индексу', 'funcs': ['city'], 'runs': [{'in': [], 'out': '10115: Berlin\n04109: Leipzig'}], 'named': ['city']}, {'part': 2, 'n': 8, 'title': 'Курс без падений', 'funcs': ['convert'], 'runs': [{'in': [], 'out': '20 EUR = 21.014 USD\nXYZ: курс не получен'}, {'in': [], 'out': 'USD: курс не получен\nXYZ: курс не получен', 'offline': True}], 'named': ['convert']}, {'part': 3, 'n': 9, 'title': 'Студент по номеру', 'funcs': ['full_name'], 'runs': [{'in': [], 'out': 'Борис Клейн\nNone'}], 'named': ['full_name']}, {'part': 3, 'n': 10, 'title': 'Добавить баллы', 'funcs': ['add_points'], 'runs': [{'in': [], 'out': 'True\nFalse\n53'}], 'named': ['add_points']}, {'part': 3, 'n': 11, 'title': 'Зачислить', 'funcs': ['add_student'], 'runs': [{'in': [], 'out': "1005\n{'first': 'Дана', 'last': 'Фогель', 'points': 0}\nВера\n1001\n{1001: {'first': 'Егор', 'last': 'Ланг', 'points': 0}}"}], 'named': ['add_student']}, {'part': 3, 'n': 12, 'title': 'Кому не хватает', 'funcs': ['below_limit'], 'runs': [{'in': [], 'out': '[1002, 1004]\n[1004]\n[]'}], 'named': ['below_limit']}, {'part': 3, 'n': 13, 'title': 'Номера из ответа сайта', 'funcs': ['keys_to_int'], 'runs': [{'in': [], 'out': "Борис\n[1001, 1002]\n['1001', '1002']"}], 'named': ['keys_to_int']}], 'oral': ['def add(x):\n    x + 10\n\nprint(add(5))', 'def first(numbers):\n    for n in numbers:\n        return n\n\nprint(first([3, 4, 5]))', 'def double(x):\n    print(x * 2)\n\ny = double(4)\nprint(y)', 'def show():\n    print(genders)\n\ndef main():\n    genders = {"male", "female"}\n    show()\n\nmain()', 'def menu(choice):\n    if choice == "1":\n        print("Выдано")\n    elif choice == "2":\n        search()\n\nmenu("1")\nmenu("2")', 'grade = 6.0\nprint(grade > 5.0 and grade < 1.0)']},
-    'rno3': {'tasks': [{'part': 0, 'n': 1, 'title': 'Цена доставки', 'funcs': ['delivery_price'], 'runs': [], 'named': ['delivery_price'], 'given': {'delivery_price': 'def delivery_price(total: float) -> float:\n    """\n    Считает цену доставки по сумме заказа.\n\n    Сигнатура: delivery_price: float -> float\n    Параметр total: сумма заказа в евро\n    Результат: 5, если заказ маленький;\n        0, если сумма заказа больше 30\n    Предусловие: total >= 10\n    Побочные эффекты: нет\n    """\n    if total < 10:\n        return None\n    if total < 20:\n        return 5\n    if total < 30:\n        return 2.5\n    return 0'}, 'explore': {'codes': [], 'what': 'вызов и ответ - по одному на каждый return и на границах', 'returns': True, 'sample': 'delivery_price(50) -> 0'}}, {'part': 0, 'n': 2, 'title': 'Две оценки', 'funcs': ['is_grade', 'average_grade'], 'runs': [{'in': [], 'out': '2.5\nNone\nNone\nNone'}], 'named': ['is_grade', 'average_grade'], 'calls': [{'call': 'average_grade(2.0, 3.0)', 'want': '2.5'}, {'call': 'average_grade(6.0, 3.0)', 'want': 'None'}, {'call': 'average_grade(2.0, 0)', 'want': 'None'}, {'call': 'average_grade("2.0", 3.0)', 'want': 'None'}, {'call': 'average_grade(1.0, 5.0)', 'want': '3.0', 'spec': True}], 'given': {'is_grade': 'def is_grade(value) -> bool:\n    """\n    Проверяет, что value - оценка: число от 1.0 до 5.0.\n\n    Сигнатура: is_grade: любой тип -> bool\n    Параметр value: любое значение\n    Результат: True, если value - число от 1.0 до 5.0; иначе False\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    if type(value) is not int and type(value) is not float:\n        return False\n    return 1.0 <= value <= 5.0'}}, {'part': 0, 'n': 3, 'title': 'Список покупок', 'funcs': ['parse_item', 'add_item'], 'runs': [{'in': ['молоко; 2', 'масло; 1', 'молоко; 5', ''], 'out': 'Товар: молоко; 2\nТовар: масло; 1\nТовар: молоко; 5\nТакой товар уже есть\nТовар: \nТоваров: 2\nмолоко: 2\nмасло: 1'}], 'named': ['parse_item', 'add_item'], 'calls': [{'call': 'parse_item("хлеб; 3")', 'want': "('хлеб', 3)", 'spec': True}, {'do': 'cart = []'}, {'call': 'add_item(cart, ("хлеб", 3))', 'want': 'True', 'spec': True}, {'call': 'add_item(cart, ("хлеб", 1))', 'want': 'False', 'spec': True}, {'call': 'len(cart)', 'want': '1', 'spec': True}], 'given': {'parse_item': 'def parse_item(line: str) -> tuple:\n    """\n    Разбирает строку из списка покупок.\n\n    Сигнатура: parse_item: str -> str int\n    Параметр line: строка вида "молоко; 2"\n    Результат: кортеж (название, количество)\n    Предусловие: в строке название и целое число через ;\n    Побочные эффекты: нет\n    """\n    parts = line.split(";")\n    return parts[0].strip(), int(parts[1])', 'add_item': 'def add_item(cart: list, item: tuple) -> bool:\n    """\n    Добавляет товар в список покупок, если его там ещё нет.\n\n    Сигнатура: add_item: list tuple -> bool\n    Параметр cart: список покупок\n    Параметр item: товар, кортеж (название, количество)\n    Результат: True, если товар добавлен; False, если товар с таким\n        названием в списке уже есть\n    Предусловие: в cart лежат только кортежи (название, количество)\n    Побочные эффекты: добавленный товар стоит в конце списка cart\n    """\n    for one in cart:\n        if one[0] == item[0]:\n            return False\n    cart.append(item)\n    return True'}}, {'part': 0, 'n': 4, 'title': 'Размер посылки', 'funcs': ['parcel_size'], 'runs': [], 'named': ['parcel_size'], 'calls': [{'call': 'parcel_size(3)', 'want': "'S'", 'spec': True}, {'call': 'parcel_size(10)', 'want': "'M'", 'spec': True}, {'call': 'parcel_size(0)', 'want': 'None', 'spec': True}, {'call': 'parcel_size(21)', 'want': 'None', 'spec': True}, {'call': 'parcel_size(5)', 'want': "'S'", 'spec': True}, {'call': 'parcel_size(6)', 'want': "'M'", 'spec': True}, {'call': 'parcel_size(1)', 'want': "'S'", 'spec': True}, {'call': 'parcel_size(20)', 'want': "'M'", 'spec': True}], 'keep_spec': True, 'code_first': True, 'bugs': 0, 'tested': ['parcel_size'], 'testnames': ['test_parcel_size'], 'negative': ['parcel_size'], 'note': True, 'start': {'parcel_size': 'def parcel_size(weight: int) -> str:\n    """\n    Определяет размер посылки по весу.\n\n    Сигнатура: parcel_size: int -> str\n    Параметр weight: вес посылки в килограммах\n    Результат: "S", если weight от 1 до 5, границы входят;\n        "M", если weight от 6 до 20, границы входят;\n        None, если weight меньше 1 или больше 20\n    Предусловие: weight - целое число\n    Побочные эффекты: нет\n    """\n    if weight < 1 or weight > 20:\n        print("Такую посылку не принимаем")\n    if weight < 5:\n        return "S"\n    return "M"'}}, {'part': 0, 'n': 5, 'title': 'Допуск к экзамену', 'funcs': ['is_admitted'], 'runs': [], 'named': ['is_admitted'], 'calls': [{'do': "students = {1001: {'name': 'Анна Вебер', 'points': 45}, 1002: {'name': 'Борис Клейн', 'points': 60}, 1004: {'name': 'Вера Шульц', 'points': 44}}"}, {'call': 'is_admitted(students, 1002, 45)', 'want': 'True'}, {'call': 'is_admitted(students, 1004, 45)', 'want': 'False'}, {'call': 'is_admitted(students, 1003, 45) is None', 'want': 'True'}, {'call': 'is_admitted(students, 1001, 45)', 'want': 'True', 'spec': True}], 'code_first': True, 'bugs': 0, 'tested': ['is_admitted'], 'testnames': ['test_is_admitted'], 'negative': ['is_admitted']}]},
-    'sr2_2': {'tasks': [{'part': 1, 'n': 1, 'title': 'Тревога по пульсу', 'funcs': ['alarm'], 'runs': [{'in': [], 'out': 'True False False True False'}], 'named': ['alarm']}, {'part': 1, 'n': 2, 'title': 'Сдал экзамен', 'funcs': ['passed'], 'runs': [{'in': [], 'out': 'Сдали: [1.3, 2.0, 4.0]\nВсе оценки: [1.3, 4.7, 2.0, 5.0, 4.0]'}], 'named': ['passed']}, {'part': 1, 'n': 3, 'title': 'Счёт в кафе', 'funcs': ['total'], 'runs': [{'in': [], 'out': 'Итого: 25.5'}], 'named': ['total']}, {'part': 1, 'n': 4, 'title': 'Курсы на день', 'funcs': ['show_day'], 'runs': [{'in': [], 'out': '101 Йога: свободно 7\n102 Бокс: свободно 0\nКурсов: 2\nВ этот день курсов нет'}], 'named': ['show_day']}]},
-    'sr2_3': {'tasks': [{'part': 1, 'n': 1, 'title': 'Давление в шинах', 'funcs': ['need_pump'], 'runs': [{'in': [], 'out': 'True False False True False'}], 'named': ['need_pump']}, {'part': 1, 'n': 2, 'title': 'Дорогие покупки', 'funcs': ['expensive'], 'runs': [{'in': [], 'out': 'Дорогие: [12.5, 40.0, 15.0]\nВсе цены: [12.5, 3.0, 10.0, 40.0, 7.5, 15.0]'}], 'named': ['expensive']}, {'part': 1, 'n': 3, 'title': 'Свободные комнаты', 'funcs': ['free_rooms'], 'runs': [{'in': [], 'out': '102: свободно 2\n103: свободно 1\nКомнат: 2\nСвободных комнат нет'}], 'named': ['free_rooms']}], 'starter': '# Самостоятельная СР2-3. Таймер - 20 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. На 15-й минуте - стоп: F5 в check.py и просто Enter (все задачи),\n#    исправь главное и вставь строку «Итог» в самый конец этого файла.\n#    На 20-й минуте отправь sr2_3.py и check_журнал.txt.\n\n# %% Задача 1 «Давление в шинах»\n# need_pump: float -> bool\ndef need_pump(pressure):\n    pass\n\n\nprint(need_pump(1.9), need_pump(2.0), need_pump(2.5),\n      need_pump(2.6), need_pump(2.2))\n\n# %% Задача 2 «Дорогие покупки»\n# expensive: list float -> list\ndef expensive(prices, limit):\n    pass\n\n\nprices = [12.5, 3.0, 10.0, 40.0, 7.5, 15.0]\nbig = expensive(prices, 10)\nprint("Дорогие:", big)\nprint("Все цены:", prices)\n\n# %% Задача 3 «Свободные комнаты»\n# free_rooms: dict -> None\ndef free_rooms(rooms):\n    for number in rooms:\n        room = rooms[number]       # запись этой комнаты: всё о ней бери из room\n        pass\n\n\nrooms = {\n    101: {"places": 2, "taken": 2},\n    102: {"places": 3, "taken": 1},\n    103: {"places": 1, "taken": 0},\n}\nfull = {201: {"places": 2, "taken": 2}}\nfree_rooms(rooms)\nfree_rooms(full)\n'},
-    'sr2_4': {'tasks': [{'part': 1, 'n': 1, 'title': 'Холодильник', 'funcs': ['need_repair'], 'runs': [{'in': [], 'out': 'False True False False True'}], 'named': ['need_repair']}, {'part': 1, 'n': 2, 'title': 'Короткие треки', 'funcs': ['short_tracks'], 'runs': [{'in': [], 'out': 'Короткие: [3.5, 2.75, 1.5]\nВсе треки: [3.5, 4.0, 2.75, 6.25, 4.0, 1.5]'}], 'named': ['short_tracks']}, {'part': 1, 'n': 3, 'title': 'Не хватает до зачёта', 'funcs': ['need_points'], 'runs': [{'in': [], 'out': '1002 Анна: не хватает 5\n1003 Вера: не хватает 12\nСтудентов: 2\nВсе сдали'}], 'named': ['need_points']}], 'starter': '# Самостоятельная СР2-4. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. Таймер зазвенел - финиш: F5 в check.py и сделай то, что под «ФИНИШ».\n#    Потом отправь sr2_4.py и check_журнал.txt.\n\n# %% Задача 1 «Холодильник»\n# need_repair: float -> bool\ndef need_repair(temp):\n    pass\n\n\nprint(need_repair(4.0), need_repair(1.5), need_repair(6.0),\n      need_repair(2.0), need_repair(7.0))\n\n# %% Задача 2 «Короткие треки»\n# short_tracks: list float -> list\ndef short_tracks(durations, limit):\n    pass\n\n\ndurations = [3.5, 4.0, 2.75, 6.25, 4.0, 1.5]\nshort = short_tracks(durations, 4.0)\nprint("Короткие:", short)\nprint("Все треки:", durations)\n\n# %% Задача 3 «Не хватает до зачёта»\n# need_points: dict -> None\ndef need_points(students):\n    pass\n\n\nstudents = {\n    1001: {"name": "Борис", "points": 72},\n    1002: {"name": "Анна", "points": 45},\n    1003: {"name": "Вера", "points": 38},\n}\nstrong = {\n    2001: {"name": "Дана", "points": 50},\n    2002: {"name": "Егор", "points": 91},\n}\nneed_points(students)\nneed_points(strong)\n'},
-    'sr2_5': {'tasks': [{'part': 1, 'n': 1, 'title': 'Счёт в кафе', 'funcs': ['order_sum', 'tip', 'bill'], 'runs': [{'in': [], 'out': '7.5\n11.0\n26.95\n0'}], 'named': ['order_sum', 'tip', 'bill']}, {'part': 1, 'n': 2, 'title': 'Библиотека', 'funcs': ['give', 'free_report'], 'runs': [{'in': [], 'out': 'Нет такой книги\nВсе экземпляры выданы\nВыдано, осталось 0\n102 Война и мир: свободно 2\nВсего книг: 1\nСвободных книг нет'}], 'named': ['give', 'free_report']}], 'starter': '# Самостоятельная СР2-5. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. Обе задачи ✓ или таймер зазвенел - финиш: F5 в check.py и просто\n#    Enter, сделай то, что он скажет. Потом отправь sr2_5.py и\n#    check_журнал.txt.\n\n# %% Задача 1 «Счёт в кафе»\n# order_sum: list -> float\ndef order_sum(prices):\n    pass\n\n\n# tip: float -> float\ndef tip(total):\n    pass\n\n\n# bill: list -> float\ndef bill(prices):\n    pass\n\n\nprint(bill([4.5, 3.0]))\nprint(bill([6.0, 4.0]))\nprint(bill([12.0, 8.5, 4.0]))\nprint(bill([]))\n\n# %% Задача 2 «Библиотека»\n# give: dict int -> str\ndef give(books, number):\n    pass\n\n\n# free_report: dict -> None\ndef free_report(books):\n    pass\n\n\nbooks = {\n    101: {"title": "Мастер и Маргарита", "copies": 2, "given": 2},\n    102: {"title": "Война и мир", "copies": 3, "given": 1},\n    104: {"title": "Идиот", "copies": 1, "given": 0},\n}\nprint(give(books, 103))\nprint(give(books, 101))\nprint(give(books, 104))\nfree_report(books)\nfree_report({7: {"title": "Тест", "copies": 1, "given": 1}})\n'},
-    'sr2_6': {'tasks': [{'part': 1, 'n': 1, 'title': 'Скидка в магазине', 'funcs': ['basket_sum', 'discount', 'to_pay'], 'runs': [{'in': [], 'out': '75.5\n95.0\n152.0\n0'}], 'named': ['basket_sum', 'discount', 'to_pay']}, {'part': 1, 'n': 2, 'title': 'Кинотеатр', 'funcs': ['sell', 'free_shows'], 'runs': [{'in': [], 'out': 'Нет такого сеанса\nМест нет\nПродано, осталось 0\n12 Сталкер: свободно 3\nВсего сеансов: 1\nСвободных мест нет'}], 'named': ['sell', 'free_shows']}], 'starter': '# Самостоятельная СР2-6. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. После каждой правки - F5 в check.py и номер\n#    задачи: ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - замени тело этой функции на pass и\n#    переходи к следующей задаче. Файл всегда должен запускаться.\n# 4. Обе задачи ✓ или таймер зазвенел - финиш: F5 в check.py и просто\n#    Enter, сделай то, что он скажет. Потом отправь sr2_6.py и\n#    check_журнал.txt.\n\n# %% Задача 1 «Скидка в магазине»\n# basket_sum: list -> float\ndef basket_sum(prices):\n    pass\n\n\n# discount: float -> float\ndef discount(total):\n    pass\n\n\n# to_pay: list -> float\ndef to_pay(prices):\n    pass\n\n\nprint(to_pay([30.0, 45.5]))\nprint(to_pay([60.0, 40.0]))\nprint(to_pay([120.0, 30.0, 10.0]))\nprint(to_pay([]))\n\n# %% Задача 2 «Кинотеатр»\n# sell: dict int -> str\ndef sell(shows, number):\n    pass\n\n\n# free_shows: dict -> None\ndef free_shows(shows):\n    pass\n\n\nshows = {\n    11: {"title": "Солярис", "seats": 2, "sold": 2},\n    12: {"title": "Сталкер", "seats": 4, "sold": 1},\n    14: {"title": "Зеркало", "seats": 1, "sold": 0},\n}\nprint(sell(shows, 13))\nprint(sell(shows, 11))\nprint(sell(shows, 14))\nfree_shows(shows)\nfree_shows({5: {"title": "Тест", "seats": 1, "sold": 1}})\n'},
-    'sr2_7': {'tasks': [{'part': 1, 'n': 1, 'title': 'Зарплата за неделю', 'funcs': ['week_sum', 'tax', 'net_pay'], 'runs': [{'in': [], 'out': '270.0\n440.0\n528.44\n0'}], 'named': ['week_sum', 'tax', 'net_pay']}, {'part': 1, 'n': 2, 'title': 'Спортзал', 'funcs': ['book', 'free_trainings'], 'runs': [{'in': [], 'out': 'Нет такой тренировки\nМест нет\nЗаписано, осталось 0\n22 Бокс: свободно 2\nВсего тренировок: 1\nСвободных мест нет'}], 'named': ['book', 'free_trainings']}], 'starter': '# Самостоятельная СР2-7. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. После каждой правки - F5 в check.py и номер\n#    задачи: ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - переходи к следующей задаче. Если\n#    файл из-за неё не запускается, замени тело этой функции на pass.\n# 4. Обе задачи ✓ или таймер зазвенел - финиш: F5 в check.py и просто\n#    Enter, сделай то, что он скажет. Потом отправь sr2_7.py и\n#    check_журнал.txt.\n\n# %% Задача 1 «Зарплата за неделю»\n# week_sum: list -> float\ndef week_sum(pays):\n    pass\n\n\n# tax: float -> float\ndef tax(total):\n    pass\n\n\n# net_pay: list -> float\ndef net_pay(pays):\n    pass\n\n\nprint(net_pay([120.0, 150.0]))\nprint(net_pay([300.0, 200.0]))\nprint(net_pay([250.0, 250.0, 100.5]))\nprint(net_pay([]))\n\n# %% Задача 2 «Спортзал»\n# book: dict int -> str\ndef book(trainings, number):\n    pass\n\n\n# free_trainings: dict -> None\ndef free_trainings(trainings):\n    pass\n\n\ntrainings = {\n    21: {"title": "Йога", "places": 2, "booked": 2},\n    22: {"title": "Бокс", "places": 5, "booked": 3},\n    24: {"title": "Пилатес", "places": 1, "booked": 0},\n}\nprint(book(trainings, 23))\nprint(book(trainings, 21))\nprint(book(trainings, 24))\nfree_trainings(trainings)\nfree_trainings({7: {"title": "Тест", "places": 1, "booked": 1}})\n'},
-    'sr2_8': {'tasks': [{'part': 1, 'n': 1, 'title': 'Прокат велосипедов', 'funcs': ['cost', 'count_free', 'rent', 'show_free'], 'runs': [{'in': [], 'out': '20.0\n27.0\n25.92\n7\nНет такого велосипеда\nВсе выданы\nВыдан, к оплате 16.0\nВыдан, к оплате 12.69\n51 Городской: свободно 1\n54 Детский: свободно 4\nВсего свободно: 5\nСвободных нет'}], 'named': ['cost', 'count_free', 'rent', 'show_free'], 'steps': [{'code': 'print(cost(10.0, 2))', 'func': 'cost', 'out': '20.0', 'before': {}, 'after': {}, 'row': 0}, {'code': 'print(cost(10.0, 3))', 'func': 'cost', 'out': '27.0', 'before': {}, 'after': {}, 'row': 1}, {'code': 'print(cost(4.8, 6))', 'func': 'cost', 'out': '25.92', 'before': {}, 'after': {}, 'row': 2}, {'code': 'print(count_free(bikes))', 'func': 'count_free', 'out': '7', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'row': 3}, {'code': 'print(rent(bikes, 53, 1))', 'func': 'rent', 'out': 'Нет такого велосипеда', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'row': 4}, {'code': 'print(rent(bikes, 52, 1))', 'func': 'rent', 'out': 'Все выданы', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'row': 5}, {'code': 'print(rent(bikes, 51, 2))', 'func': 'rent', 'out': 'Выдан, к оплате 16.0', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'row': 6}, {'code': 'print(rent(bikes, 54, 3))', 'func': 'rent', 'out': 'Выдан, к оплате 12.69', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 4}}"}, 'row': 7}, {'code': 'show_free(bikes)', 'func': 'show_free', 'out': '51 Городской: свободно 1\n54 Детский: свободно 4\nВсего свободно: 5', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 4}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 4}}"}, 'row': 8}, {'code': "show_free({7: {'title': 'Тест', 'price': 5.0, 'free': 0}})", 'func': 'show_free', 'out': 'Свободных нет', 'before': {}, 'after': {}, 'row': 11}], 'answers': {'cost': [['(10.0, 2)', '20.0'], ['(10.0, 3)', '27.0'], ['(4.8, 6)', '25.92'], ['(8.0, 2)', '16.0'], ['(4.7, 3)', '12.69']], 'count_free': [["({51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}},)", '7'], ["({51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 4}},)", '5'], ["({7: {'title': 'Тест', 'price': 5.0, 'free': 0}},)", '0']]}, 'uses': {'rent': ['cost'], 'show_free': ['count_free']}, 'percents': [10], 'numbers': [2, 3, 10]}], 'starter': '# Самостоятельная СР2-8. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Пиши функции по порядку. Написал функцию - F5 в check.py: ✓ -\n#    дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты функция не выходит - переходи к следующей.\n# 4. Таймер зазвенел - финиш: F5 в check.py и сделай то, что он скажет.\n#    Потом отправь sr2_8.py и check_журнал.txt.\n\n# %% Задача 1 «Прокат велосипедов»\n# cost: float int -> float\ndef cost(price, days):\n    pass\n\n\n# count_free: dict -> int\ndef count_free(bikes):\n    pass\n\n\n# rent: dict int int -> str\ndef rent(bikes, number, days):\n    pass\n\n\n# show_free: dict -> None\ndef show_free(bikes):\n    pass\n\n\nbikes = {\n    51: {"title": "Городской", "price": 8.0, "free": 2},\n    52: {"title": "Горный", "price": 12.5, "free": 0},\n    54: {"title": "Детский", "price": 4.7, "free": 5},\n}\nprint(cost(10.0, 2))\nprint(cost(10.0, 3))\nprint(cost(4.8, 6))\nprint(count_free(bikes))\nprint(rent(bikes, 53, 1))\nprint(rent(bikes, 52, 1))\nprint(rent(bikes, 51, 2))\nprint(rent(bikes, 54, 3))\nshow_free(bikes)\nshow_free({7: {"title": "Тест", "price": 5.0, "free": 0}})\n'},
-    'sr2_9': {'tasks': [{'part': 1, 'n': 1, 'title': 'Лавка героев', 'funcs': ['add_gold', 'total_price', 'buy', 'show_gold'], 'runs': [{'in': [], 'out': "{'Рыцарь': 14, 'Маг': 7, 'Эльф': 8}\nДва щита и зелье: 9\nРыцарь - куплено за 5, осталось 9\nМаг - не хватает золота\nГном - нет такого героя\nМаг - куплено за 7, осталось 0\nРыцарь - не хватает золота\nРыцарь: 9\nМаг: 0\nЭльф: 8"}], 'named': ['add_gold', 'total_price', 'buy', 'show_gold'], 'steps': [{'code': "add_gold(gold, 'Маг', 3)", 'func': 'add_gold', 'out': '', 'before': {'gold': "{'Рыцарь': 14, 'Маг': 4}"}, 'after': {'gold': "{'Рыцарь': 14, 'Маг': 7}"}, 'row': 0}, {'code': "add_gold(gold, 'Эльф', 8)", 'func': 'add_gold', 'out': '', 'before': {'gold': "{'Рыцарь': 14, 'Маг': 7}"}, 'after': {'gold': "{'Рыцарь': 14, 'Маг': 7, 'Эльф': 8}"}, 'row': 0}, {'code': "print('Два щита и зелье:', total_price(prices, ['щит', 'щит', 'зелье']))", 'func': 'total_price', 'out': 'Два щита и зелье: 9', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}"}, 'row': 1}, {'code': "print('Рыцарь', '-', buy(prices, gold, 'Рыцарь', ['щит', 'зелье']))", 'func': 'buy', 'out': 'Рыцарь - куплено за 5, осталось 9', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 14, 'Маг': 7, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'row': 2}, {'code': "print('Маг', '-', buy(prices, gold, 'Маг', ['щит', 'щит']))", 'func': 'buy', 'out': 'Маг - не хватает золота', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'row': 3}, {'code': "print('Гном', '-', buy(prices, gold, 'Гном', ['зелье']))", 'func': 'buy', 'out': 'Гном - нет такого героя', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'row': 4}, {'code': "print('Маг', '-', buy(prices, gold, 'Маг', ['меч', 'зелье']))", 'func': 'buy', 'out': 'Маг - куплено за 7, осталось 0', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'row': 5}, {'code': "print('Рыцарь', '-', buy(prices, gold, 'Рыцарь', ['меч', 'щит']))", 'func': 'buy', 'out': 'Рыцарь - не хватает золота', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'row': 6}, {'code': 'show_gold(gold)', 'func': 'show_gold', 'out': 'Рыцарь: 9\nМаг: 0\nЭльф: 8', 'before': {'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'after': {'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'row': 7}], 'answers': {'total_price': [["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['щит', 'щит', 'зелье'])", '9'], ["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['щит', 'зелье'])", '5'], ["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['щит', 'щит'])", '8'], ["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['меч', 'зелье'])", '7'], ["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['меч', 'щит'])", '10']]}, 'uses': {'buy': ['total_price']}, 'top_down': {'add_gold': ['gold', 'hero', 'coins'], 'total_price': ['prices', 'items'], 'buy': ['prices', 'gold', 'hero', 'items'], 'show_gold': ['gold']}, 'percents': [], 'numbers': []}], 'starter': '# Самостоятельная СР2-9. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Каркас: под строкой «Твои функции» напиши четыре def с листа, под\n#    каждой - pass. F5 в check.py: программа должна дойти до конца.\n# 3. Пиши функции по порядку вместо pass. Написал функцию - F5: ✓ -\n#    дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 4. 3 минуты функция не выходит - переходи к следующей.\n# 5. Таймер зазвенел - финиш: F5 в check.py и сделай то, что он скажет.\n#    Потом отправь sr2_9.py и check_журнал.txt.\n\n# %% Задача 1 «Лавка героев»\n# ---------------- Твои функции - здесь ----------------\n\n\n\n# ---------------- программа: здесь ничего не меняй ----------------\nprices = {"меч": 6, "щит": 4, "лук": 2, "зелье": 1}   # вещь -> цена\ngold = {"Рыцарь": 14, "Маг": 4}                       # герой -> его золото\nqueue = [("Рыцарь", ["щит", "зелье"]),                # герой, его вещи\n         ("Маг", ["щит", "щит"]),\n         ("Гном", ["зелье"]),\n         ("Маг", ["меч", "зелье"]),\n         ("Рыцарь", ["меч", "щит"])]\n\nadd_gold(gold, "Маг", 3)\nadd_gold(gold, "Эльф", 8)\nprint(gold)\n\nprint("Два щита и зелье:",\n      total_price(prices, ["щит", "щит", "зелье"]))\n\nfor hero, items in queue:\n    print(hero, "-", buy(prices, gold, hero, items))\n\nshow_gold(gold)\n'},
-    'sr3_1': {'tasks': [{'part': 0, 'n': 1, 'title': 'Опоздание рейса', 'funcs': ['delay_payment'], 'runs': [], 'named': ['delay_payment'], 'keep_spec': True, 'bugs': 0, 'tested': ['delay_payment'], 'testnames': ['test_delay_payment'], 'negative': ['delay_payment'], 'start': {'delay_payment': 'def delay_payment(minutes: int) -> int:\n    """\n    Считает, сколько евро авиакомпания платит за опоздание рейса.\n\n    Сигнатура: delay_payment: int -> int\n    Параметр minutes: на сколько минут опоздал рейс\n    Результат: 0, если minutes от 0 до 179;\n        250, если minutes не меньше 180;\n        None, если minutes меньше 0 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    pass'}, 'half': {'kind': 'code', 'func': 'delay_payment', 'test': 'test_delay_payment', 'tests': ['def test_delay_payment():\n    check_equal(delay_payment(0), 0, "рейс вовремя")\n    check_equal(delay_payment(179), 0, "граница 179")\n    check_equal(delay_payment(180), 250, "граница 180")\n    check_equal(delay_payment(-1), None, "граница -1")\n    check_equal(delay_payment("180"), None, "строка")\n    check_equal(delay_payment(90.5), None, "дробное")']}}, {'part': 0, 'n': 2, 'title': 'Вес чемодана', 'funcs': ['bag_fee'], 'runs': [], 'named': ['bag_fee'], 'given': {'bag_fee': 'def bag_fee(weight: int) -> int:\n    """\n    Считает доплату за чемодан в евро.\n\n    Сигнатура: bag_fee: int -> int\n    Параметр weight: вес чемодана в килограммах\n    Результат: 0, если weight от 1 до 23;\n        60, если weight от 24 до 32;\n        None, если weight меньше 1, больше 32 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    if type(weight) != int or weight < 1 or weight > 32:\n        return None\n    if weight < 23:\n        return 0\n    return 60'}, 'keep_spec': True, 'bugs': 1, 'tested': ['bag_fee'], 'testnames': ['test_bag_fee'], 'negative': ['bag_fee'], 'note': True, 'half': {'kind': 'tests', 'func': 'bag_fee', 'test': 'test_bag_fee'}}, {'part': 0, 'n': 3, 'title': 'Класс в самолёте', 'funcs': ['travel_class'], 'runs': [{'in': [], 'out': '0 None\n1 бизнес\n5 бизнес\n6 эконом\n30 эконом\n31 None'}], 'named': ['travel_class'], 'given': {'travel_class': 'def travel_class(row: int) -> str:\n    """\n    Определяет класс пассажира по номеру ряда.\n\n    Сигнатура: travel_class: int -> str\n    Параметр row: номер ряда в самолёте\n    Результат: ...\n    Предусловие: ...\n    Побочные эффекты: ...\n    """\n    if row < 1 or row > 30:\n        return None\n    if row <= 5:\n        return "бизнес"\n    return "эконом"'}, 'half': {'kind': 'spec', 'func': 'travel_class', 'test': None}}], 'starter': '# Самостоятельная СР3-1. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - переходи к следующей задаче.\n#    Файл всегда должен запускаться.\n# 4. Таймер зазвенел - финиш: F5 в check.py и сделай то, что под «ФИНИШ».\n#    Потом отправь sr3_1.py и check_журнал.txt.\n\n# %% Задача 1 «Опоздание рейса»\ndef delay_payment(minutes: int) -> int:\n    """\n    Считает, сколько евро авиакомпания платит за опоздание рейса.\n\n    Сигнатура: delay_payment: int -> int\n    Параметр minutes: на сколько минут опоздал рейс\n    Результат: 0, если minutes от 0 до 179;\n        250, если minutes не меньше 180;\n        None, если minutes меньше 0 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    pass\n\n\ndef check_equal(actual, expected, name):\n    if actual == expected:\n        print("Тест пройден:", name)\n    else:\n        print(f"ОШИБКА в {name}: ожидалось {expected}, "\n              f"получено {actual}")\n\n\ndef test_delay_payment():\n    check_equal(delay_payment(0), 0, "рейс вовремя")\n    check_equal(delay_payment(179), 0, "граница 179")\n    check_equal(delay_payment(180), 250, "граница 180")\n    check_equal(delay_payment(-1), None, "граница -1")\n    check_equal(delay_payment("180"), None, "строка")\n    check_equal(delay_payment(90.5), None, "дробное")\n\n\ntest_delay_payment()\n\n# %% Задача 2 «Вес чемодана»\ndef bag_fee(weight: int) -> int:\n    """\n    Считает доплату за чемодан в евро.\n\n    Сигнатура: bag_fee: int -> int\n    Параметр weight: вес чемодана в килограммах\n    Результат: 0, если weight от 1 до 23;\n        60, если weight от 24 до 32;\n        None, если weight меньше 1, больше 32 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    if type(weight) != int or weight < 1 or weight > 32:\n        return None\n    if weight < 23:\n        return 0\n    return 60\n\n\ndef check_equal(actual, expected, name):\n    if actual == expected:\n        print("Тест пройден:", name)\n    else:\n        print(f"ОШИБКА в {name}: ожидалось {expected}, "\n              f"получено {actual}")\n\n\ndef test_bag_fee():\n    pass\n\n\ntest_bag_fee()\n# Ошибка коллеги: при весе ... функция вернула ..., а должна ...\n\n# %% Задача 3 «Класс в самолёте»\ndef travel_class(row: int) -> str:\n    """\n    Определяет класс пассажира по номеру ряда.\n\n    Сигнатура: travel_class: int -> str\n    Параметр row: номер ряда в самолёте\n    Результат: ...\n    Предусловие: ...\n    Побочные эффекты: ...\n    """\n    if row < 1 or row > 30:\n        return None\n    if row <= 5:\n        return "бизнес"\n    return "эконом"\n\n\nfor number in (0, 1, 5, 6, 30, 31):\n    print(number, travel_class(number))\n'},
+    'lab11': {'tasks': [{'part': 1, 'n': 1, 'title': 'Сумма цифр', 'funcs': ['digit_sum'], 'runs': [{'in': ['1234'], 'out': 'Число: 1234\nСумма цифр: 10'}], 'named': ['digit_sum'], 'cell': 'На занятии. Задача 1 «Сумма цифр»', 'calls': [{'call': 'digit_sum(1234)', 'want': '10'}, {'call': 'digit_sum(0)', 'want': '0'}], 'input': {'word': True}}, {'part': 1, 'n': 2, 'title': 'Середина слова', 'funcs': ['middle'], 'runs': [{'in': ['программа'], 'out': 'Слово: программа\nСередина: р'}, {'in': ['Python'], 'out': 'Слово: Python\nСередина: th'}], 'named': ['middle'], 'cell': 'На занятии. Задача 2 «Середина слова»', 'calls': [{'call': 'middle("кот")', 'want': "'о'"}, {'call': 'middle("мама")', 'want': "'ам'"}, {'call': 'middle("я")', 'want': "'я'"}]}, {'part': 1, 'n': 3, 'title': 'Дыры в спецификации', 'funcs': ['grade_text'], 'runs': [], 'named': ['grade_text'], 'cell': 'На занятии. Задача 3 «Дыры в спецификации»', 'given': {'grade_text': 'def grade_text(points):\n    """\n    Переводит баллы в оценку.\n    Параметр points: баллы за экзамен\n    Результат: "отлично", "хорошо", "удовлетворительно"\n        или "неудовлетворительно"\n    """\n    if points >= 90:\n        return "отлично"\n    if points >= 75:\n        return "хорошо"\n    if points >= 50:\n        return "удовлетворительно"\n    return "неудовлетворительно"'}, 'explore': {'codes': [], 'what': 'что подал, чего ждал и что функция вернула на самом деле (или какая ошибка случилась)', 'sample': "grade_text(60) -> 'удовлетворительно'"}}, {'part': 2, 'n': 1, 'title': 'Реализуй по спецификации', 'funcs': ['count_long_words', 'raise_prices'], 'runs': [], 'named': ['count_long_words', 'raise_prices'], 'cell': 'Дома. Задача 1 «Реализуй по спецификации»', 'calls': [{'call': 'count_long_words("Мама мыла раму", 4)', 'want': '3'}, {'call': 'count_long_words("Я иду домой, а ты?", 6)', 'want': '1'}, {'do': 'prices = {"хлеб": 2.5, "сыр": 9.5, "кофе": 12.0}'}, {'call': 'raise_prices(prices, 10)', 'want': '1'}, {'call': 'prices', 'want': "{'хлеб': 2.75, 'сыр': 10.45, 'кофе': 13.2}"}]}, {'part': 2, 'n': 2, 'title': 'Книжная полка', 'funcs': ['parse_book', 'books_of', 'add_book'], 'runs': [{'in': ['Мастер и Маргарита; Булгаков; 1967', 'Собачье сердце; Булгаков; 1925', 'мастер и маргарита; Булгаков; 1967', 'Война и мир; Толстой; 1869', '', 'булгаков'], 'out': 'Книга: Мастер и Маргарита; Булгаков; 1967\nКнига: Собачье сердце; Булгаков; 1925\nКнига: мастер и маргарита; Булгаков; 1967\nТакая книга уже есть\nКнига: Война и мир; Толстой; 1869\nКнига: \nАвтор: булгаков\nМастер и Маргарита\nСобачье сердце'}], 'named': ['parse_book', 'books_of', 'add_book'], 'cell': 'Дома. Задача 2 «Книжная полка»', 'calls': [{'call': 'parse_book("Мастер и Маргарита; Булгаков; 1967")', 'want': "('Мастер и Маргарита', 'Булгаков', 1967)"}, {'do': 'books = [("Мастер и Маргарита", "Булгаков", 1967), ("Собачье сердце", "Булгаков", 1925)]'}, {'call': 'books_of(books, "булгаков")', 'want': "['Мастер и Маргарита', 'Собачье сердце']"}, {'call': 'add_book(books, ("мастер и маргарита", "Булгаков", 1967))', 'want': 'False'}, {'call': 'add_book(books, ("Война и мир", "Толстой", 1869))', 'want': 'True'}, {'call': 'len(books)', 'want': '3'}], 'input': {'part': True, 'more': True, 'word': True}}]},
+    'lab12': {'tasks': [{'part': 1, 'n': 1, 'title': 'Медиана', 'funcs': ['median'], 'runs': [{'in': ['5 1 3'], 'out': 'Числа через пробел: 5 1 3\nМедиана: 3.0'}, {'in': ['4 1 3 2'], 'out': 'Числа через пробел: 4 1 3 2\nМедиана: 2.5'}, {'in': [''], 'out': 'Числа через пробел: \nЧисел нет'}], 'named': ['median'], 'cell': 'На занятии. Задача 1 «Медиана»', 'calls': [{'call': 'median([5, 1, 3])', 'want': '3'}, {'call': 'median([4, 1, 3, 2])', 'want': '2.5'}, {'do': 'data = [5, 1, 3]'}, {'call': 'median(data)', 'want': '3'}, {'call': 'data', 'want': '[5, 1, 3]'}], 'input': {'part': False, 'more': False, 'word': True}}, {'part': 1, 'n': 2, 'title': 'Большие буквы', 'funcs': ['uppercase'], 'runs': [{'in': ['мама МЫЛА Раму'], 'out': 'Слова через пробел: мама МЫЛА Раму\nСлова: МАМА МЫЛА РАМУ\nИзменилось: 2'}, {'in': ['кот, пёс!'], 'out': 'Слова через пробел: кот, пёс!\nСлова: КОТ, ПЁС!\nИзменилось: 2'}], 'named': ['uppercase'], 'cell': 'На занятии. Задача 2 «Большие буквы»', 'calls': [{'do': 'words = ["мама", "МЫЛА", "Раму"]'}, {'call': 'uppercase(words)', 'want': '2'}, {'call': 'words', 'want': "['МАМА', 'МЫЛА', 'РАМУ']"}], 'input': {'part': False, 'more': False}}, {'part': 1, 'n': 3, 'title': 'Чужой код: heron', 'funcs': ['heron'], 'runs': [], 'named': ['heron'], 'cell': 'На занятии. Задача 3 «Чужой код: heron»', 'given': {'heron': 'def heron(x, s):\n    if type(x) != float and type(x) != int:\n        return -1\n    if x < 0:\n        return -2\n    if s < 0:\n        return -3\n    y = 1\n    x1 = x\n    while abs(y - x) > 10**-s:\n        x = (y + x) / 2\n        y = x1 / x\n    return round(x, s)'}, 'explore': {'codes': ['-1', '-2', '-3'], 'what': 'что подал, что функция вернула (или что случилось) и что ты понял', 'roots': True, 'sample': 'heron(9, 2) -> 3.0'}}, {'part': 2, 'n': 1, 'title': 'Объём коробки по спецификациям', 'funcs': ['is_vector', 'dot_product', 'cross_product', 'triple_product', 'box_volume'], 'runs': [], 'named': ['is_vector', 'dot_product', 'cross_product', 'triple_product', 'box_volume'], 'cell': 'Дома. Задача 1 «Объём коробки по спецификациям»', 'calls': [{'call': 'is_vector((1, 2, 3))', 'want': 'True'}, {'call': 'is_vector([1, 2, 3])', 'want': 'False'}, {'call': 'dot_product((1, 2, 3), (4, 5, 6))', 'want': '32'}, {'call': 'cross_product((1, 2, 3), (4, 5, 6))', 'want': '(-3, 6, -3)'}, {'call': 'triple_product((1, 2, 3), (4, 5, 6), (7, 8, 10))', 'want': '-3'}, {'call': 'box_volume((1, 2, 3), (4, 5, 6), (7, 8, 10))', 'want': '3'}, {'call': 'box_volume((1, 2, 3), (4, 5), (7, 8, 10))', 'want': 'None'}, {'call': 'is_vector((1, "2", 3))', 'want': 'False', 'spec': True}, {'call': 'dot_product((1, 2), (4, 5, 6))', 'want': 'None', 'spec': True}, {'call': 'cross_product((1, 2, 3), [4, 5, 6])', 'want': 'None', 'spec': True}, {'call': 'triple_product((1, 2, 3), (4, 5, 6), [7, 8, 10])', 'want': 'None', 'spec': True}, {'call': 'box_volume((2, 0, 0), (0, 3, 0), (0, 0, -4))', 'want': '24', 'spec': True}]}, {'part': 2, 'n': 2, 'title': 'Периметр многоугольника', 'funcs': ['parse_point', 'distance', 'perimeter'], 'runs': [{'in': ['0 0', '4 0', '4 3', '0 3', ''], 'out': 'Вершина (x y): 0 0\nВершина (x y): 4 0\nВершина (x y): 4 3\nВершина (x y): 0 3\nВершина (x y): \nПериметр: 14.00'}, {'in': ['1 1', '2 2', ''], 'out': 'Вершина (x y): 1 1\nВершина (x y): 2 2\nВершина (x y): \nЭто не многоугольник: нужно хотя бы три вершины'}], 'named': ['parse_point', 'distance', 'perimeter'], 'cell': 'Дома. Задача 2 «Периметр многоугольника»', 'calls': [{'call': 'parse_point("3 4")', 'want': '(3.0, 4.0)'}, {'call': 'distance((0, 0), (3, 4))', 'want': '5.0'}, {'call': 'perimeter([(0, 0), (4, 0), (4, 3), (0, 3)])', 'want': '14.0'}], 'input': {'part': True, 'more': True, 'word': True}}]},
+    'lab13': {'tasks': [{'part': 1, 'n': 1, 'title': 'Разница в возрасте', 'funcs': ['age_difference'], 'runs': [], 'named': ['age_difference'], 'cell': 'На занятии. Задача 1 «Разница в возрасте»', 'given': {'age_difference': 'def age_difference(age1: int, age2: int) -> int:\n    """\n    Разница в возрасте двух людей.\n\n    Сигнатура: age_difference: int, int -> int\n    Параметр age1: возраст первого человека\n    Параметр age2: возраст второго человека\n    Результат: на сколько лет старший человек старше младшего;\n        0, если они одного возраста\n    Предусловие: age1 >= 0 и age2 >= 0\n    Побочные эффекты: нет\n    """\n    return age1 - age2'}, 'bugs': 3, 'tested': ['age_difference'], 'testnames': ['test_age_difference'], 'note': True, 'mintests': 5, 'cover': [{'when': 'a > b', 'what': 'первый человек старше', 'call': 'age_difference(20, 15)', 'want': '5'}, {'when': 'a < b', 'what': 'первый человек младше', 'call': 'age_difference(15, 20)', 'want': '5'}, {'when': 'a == b', 'what': 'возраст одинаковый', 'call': 'age_difference(30, 30)', 'want': '0', 'why': 'Про ровесников «Результат» обещает отдельно: 0.'}]}, {'part': 1, 'n': 2, 'title': 'Сначала тесты', 'funcs': ['average'], 'runs': [], 'named': ['average'], 'cell': 'На занятии. Задача 2 «Сначала тесты»', 'calls': [{'call': 'average([2, 4, 9])', 'want': '5.0', 'said': 'Результат: сумма чисел, делённая на их количество; None, если список пустой.', 'label': 'целые числа'}, {'call': 'average([1, 2])', 'want': '1.5', 'said': 'Результат: сумма чисел, делённая на их количество; None, если список пустой.', 'label': 'ответ дробный'}, {'call': 'average([-1.5, -2.5])', 'want': '-2.0', 'said': 'Результат: сумма чисел, делённая на их количество; None, если список пустой.', 'label': 'дробные числа'}, {'call': 'average([7])', 'want': '7.0', 'said': 'Результат: сумма чисел, делённая на их количество; None, если список пустой.', 'label': 'одно число'}, {'call': 'average([])', 'want': 'None', 'said': 'Результат: сумма чисел, делённая на их количество; None, если список пустой.', 'label': 'пустой список'}], 'bugs': 0, 'tested': ['average'], 'testnames': ['test_average'], 'negative': ['average'], 'note': True, 'start': {'average': 'def average(numbers: list) -> float:\n    """\n    Среднее арифметическое чисел списка.\n\n    Сигнатура: average: list -> float\n    Параметр numbers: список чисел (int или float)\n    Результат: сумма чисел, делённая на их количество;\n        None, если список пустой\n    Предусловие: в списке только числа\n    Побочные эффекты: нет\n    """\n    pass'}}, {'part': 1, 'n': 3, 'title': 'Сделай тестируемой', 'funcs': ['ticket_price'], 'runs': [], 'named': ['ticket_price'], 'cell': 'На занятии. Задача 3 «Сделай тестируемой»', 'bugs': 0, 'tested': ['ticket_price'], 'testnames': ['test_ticket_price'], 'start': {}, 'free': {'func': 'ticket_price', 'types': ['int', 'bool'], 'said': 'Детям до 7 лет вход бесплатный, школьникам до 18 лет и пенсионерам с 65 лет билет стоит 6 евро, остальным - 12 евро; со скидкой - половина цены.', 'cases': [[[6, False], 0], [[7, False], 6], [[17, False], 6], [[18, False], 12], [[64, False], 12], [[65, False], 6], [[5, True], 0], [[12, True], 3], [[30, True], 6]]}, 'old': {'sell_ticket': 'def sell_ticket():\n    age = int(input("Возраст: "))\n    if age < 7:\n        price = 0\n    elif age < 18 or age >= 65:\n        price = 6\n    else:\n        price = 12\n    if random.randint(1, 10) == 1:\n        price = price // 2\n        print("Повезло: скидка 50 процентов")\n    print(f"Цена: {price} евро")'}, 'asks': True}, {'part': 2, 'n': 1, 'title': 'Тест-драйвер для мероприятий', 'funcs': ['free_places', 'event_line', 'next_number'], 'runs': [], 'named': ['free_places', 'event_line', 'next_number'], 'cell': 'Дома. Задача 1 «Тест-драйвер для мероприятий»', 'given': {'free_places': 'def free_places(events: dict, room: str) -> int:\n    """\n    Сколько всего свободных мест в мероприятиях одного зала.\n\n    Сигнатура: free_places: dict, str -> int\n    Параметр events: словарь мероприятий: номер -> словарь\n        с ключами "title", "room", "max", "count"\n    Параметр room: название зала, например "A12"\n    Результат: сумма max - count по всем мероприятиям, у которых\n        "room" равно room; 0, если в зале нет мероприятий\n    Предусловие: у каждого мероприятия count <= max\n    Побочные эффекты: нет\n    """\n    free = 0\n    for number in events:\n        event = events[number]\n        if event["room"] == room:\n            free += event["max"] - event["count"]\n    return free', 'event_line': 'def event_line(number: int, event: dict) -> str:\n    """\n    Строка о мероприятии для списка.\n\n    Сигнатура: event_line: int, dict -> str\n    Параметр number: номер мероприятия\n    Параметр event: словарь с ключами "title", "room", "max", "count"\n    Результат: строка вида "101 Основы Python: 2 из 3"; если\n        свободных мест нет (count равно max), в конце строки\n        добавлено ", мест нет"\n    Предусловие: count <= max\n    Побочные эффекты: нет\n    """\n    line = f"{number} {event[\'title\']}: {event[\'count\']} из {event[\'max\']}"\n    if event["count"] > event["max"]:\n        line += ", мест нет"\n    return line', 'next_number': 'def next_number(events: dict) -> int:\n    """\n    Номер для нового мероприятия.\n\n    Сигнатура: next_number: dict -> int\n    Параметр events: словарь мероприятий, ключи: номера мероприятий\n    Результат: номер на 1 больше самого большого номера в events;\n        101, если events пустой\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    return 101 + len(events)'}, 'bugs': 3, 'tested': ['free_places', 'event_line', 'next_number'], 'testnames': [], 'note': True, 'local': True}]},
+    'lab14': {'tasks': [{'part': 1, 'n': 1, 'title': 'Разница в возрасте: негативные тесты', 'funcs': ['age_difference'], 'runs': [], 'named': ['age_difference'], 'cell': 'На занятии. Задача 1 «Разница в возрасте: негативные тесты»', 'calls': [{'call': 'age_difference(20, 15)', 'want': '5', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(15, 20)', 'want': '5', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(30, 30)', 'want': '0', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(0, 40)', 'want': '40', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(40, 0)', 'want': '40', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference("20", 15)', 'want': 'None', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(15, "20")', 'want': 'None', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(2.5, 5)', 'want': 'None', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(5, 2.5)', 'want': 'None', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(-1, 20)', 'want': 'None', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}, {'call': 'age_difference(20, -1)', 'want': 'None', 'rule': 'Новое требование листа: если хотя бы один возраст меньше 0 или не целое число, функция возвращает None.'}], 'bugs': 0, 'tested': ['age_difference'], 'testnames': ['test_age_difference'], 'negative': ['age_difference'], 'note': True, 'start': {'age_difference': 'def age_difference(age1: int, age2: int) -> int:\n    """\n    Разница в возрасте двух людей.\n\n    Сигнатура: age_difference: int, int -> int\n    Параметр age1: возраст первого человека\n    Параметр age2: возраст второго человека\n    Результат: на сколько лет старший человек старше младшего;\n        0, если они одного возраста\n    Предусловие: age1 >= 0 и age2 >= 0\n    Побочные эффекты: нет\n    """\n    return abs(age1 - age2)'}}, {'part': 1, 'n': 2, 'title': 'Оценка по баллам', 'funcs': ['grade'], 'runs': [], 'named': ['grade'], 'cell': 'На занятии. Задача 2 «Оценка по баллам»', 'given': {'grade': 'def grade(points: int) -> int:\n    """\n    Оценка за экзамен по числу баллов, как в немецком вузе.\n\n    Сигнатура: grade: int -> int\n    Параметр points: число баллов\n    Результат: 1, если баллов от 90 до 100; 2, если от 75 до 89;\n        3, если от 60 до 74; 4, если от 50 до 59; 5, если от 0\n        до 49; None, если points не целое число, меньше 0\n        или больше 100\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    if type(points) != int or points < 0:\n        return None\n    if points > 90:\n        return 1\n    if points >= 75:\n        return 2\n    if points >= 60:\n        return 3\n    if points > 50:\n        return 4\n    return 5'}, 'bugs': 4, 'tested': ['grade'], 'testnames': [], 'negative': ['grade'], 'note': True, 'cover': [{'when': 'a == -1', 'what': 'граница -1', 'call': 'grade(-1)', 'want': 'None', 'why': 'Лист просит проверить каждую границу с двух сторон.'}, {'when': 'a == 0', 'what': 'граница 0', 'call': 'grade(0)', 'want': '5', 'why': 'Лист просит проверить каждую границу с двух сторон.'}, {'when': 'a == 49', 'what': 'граница 49', 'call': 'grade(49)', 'want': '5', 'why': 'Лист просит проверить каждую границу с двух сторон.'}, {'when': 'a == 50', 'what': 'граница 50', 'call': 'grade(50)', 'want': '4', 'why': 'Лист просит проверить каждую границу с двух сторон.'}, {'when': 'a == 59', 'what': 'граница 59', 'call': 'grade(59)', 'want': '4', 'why': 'Лист просит проверить каждую границу с двух сторон.'}, {'when': 'a == 60', 'what': 'граница 60', 'call': 'grade(60)', 'want': '3', 'why': 'Лист просит проверить каждую границу с двух сторон.'}, {'when': 'a == 74', 'what': 'граница 74', 'call': 'grade(74)', 'want': '3', 'why': 'Лист просит проверить каждую границу с двух сторон.'}, {'when': 'a == 75', 'what': 'граница 75', 'call': 'grade(75)', 'want': '2', 'why': 'Лист просит проверить каждую границу с двух сторон.'}, {'when': 'a == 89', 'what': 'граница 89', 'call': 'grade(89)', 'want': '2', 'why': 'Лист просит проверить каждую границу с двух сторон.'}, {'when': 'a == 90', 'what': 'граница 90', 'call': 'grade(90)', 'want': '1', 'why': 'Лист просит проверить каждую границу с двух сторон.'}, {'when': 'a == 100', 'what': 'граница 100', 'call': 'grade(100)', 'want': '1', 'why': 'Лист просит проверить каждую границу с двух сторон.'}, {'when': 'a == 101', 'what': 'граница 101', 'call': 'grade(101)', 'want': 'None', 'why': 'Лист просит проверить каждую границу с двух сторон.'}]}, {'part': 1, 'n': 3, 'title': 'Побочные эффекты', 'funcs': ['remove_negatives', 'count_positive'], 'runs': [], 'named': ['remove_negatives', 'count_positive'], 'cell': 'На занятии. Задача 3 «Побочные эффекты»', 'calls': [{'do': 'data = [3, -1, 0, -7, 5]'}, {'call': 'remove_negatives(data)', 'want': 'None', 'said': 'remove_negatives удаляет из списка все отрицательные числа: она меняет сам список, который ей передали.', 'label': ''}, {'call': 'data', 'want': '[3, 0, 5]', 'said': 'remove_negatives удаляет из списка все отрицательные числа: она меняет сам список, который ей передали.', 'label': 'разные числа', 'after': 'remove_negatives(data)'}, {'do': 'pair = [-1, -2, 4]'}, {'call': 'remove_negatives(pair)', 'want': 'None', 'said': 'remove_negatives удаляет из списка все отрицательные числа: она меняет сам список, который ей передали.', 'label': ''}, {'call': 'pair', 'want': '[4]', 'said': 'remove_negatives удаляет из списка все отрицательные числа: она меняет сам список, который ей передали.', 'label': 'два отрицательных подряд', 'after': 'remove_negatives(pair)'}, {'do': 'numbers = [1, -1, 0, 5]'}, {'call': 'count_positive(numbers)', 'want': 'None', 'said': 'count_positive записывает ответ в глобальную переменную positive_count, а список не меняет.', 'label': ''}, {'call': 'positive_count', 'want': '2', 'said': 'count_positive записывает ответ в глобальную переменную positive_count, а список не меняет.', 'label': 'разные числа', 'after': 'count_positive([1, -1, 0, 5])', 'of': 'count_positive'}, {'call': 'numbers', 'want': '[1, -1, 0, 5]', 'said': 'count_positive записывает ответ в глобальную переменную positive_count, а список не меняет.', 'label': 'список не изменился', 'after': 'count_positive(numbers)'}, {'call': 'count_positive([1, 2, 3])', 'want': 'None', 'said': 'count_positive записывает ответ в глобальную переменную positive_count, а список не меняет.', 'label': ''}, {'call': 'positive_count', 'want': '3', 'said': 'count_positive записывает ответ в глобальную переменную positive_count, а список не меняет.', 'label': 'второй вызов подряд', 'after': 'count_positive([1, 2, 3])', 'of': 'count_positive'}], 'bugs': 0, 'tested': ['remove_negatives', 'count_positive'], 'testnames': [], 'negative': ['remove_negatives'], 'sample': {'remove_negatives': ['data = [3, -1, 0, -7, 5]', 'remove_negatives(data)', 'check_equal(data, [3, 0, 5], "разные числа")'], 'count_positive': ['count_positive([1, -1, 0, 5])', 'check_equal(positive_count, 2, "разные числа")']}}, {'part': 1, 'n': 4, 'title': 'Код от ИИ: сохранение в JSON', 'funcs': ['save_students', 'load_students'], 'runs': [], 'named': ['save_students', 'load_students'], 'cell': 'На занятии. Задача 4 «Код от ИИ: сохранение в JSON»', 'keep_spec': True, 'bugs': 0, 'tested': ['save_students', 'load_students'], 'testnames': ['test_save_load'], 'note': True, 'start': {'save_students': 'def save_students(students: dict, filename: str) -> None:\n    """\n    Сохраняет учёт студентов в файл в формате JSON.\n\n    Сигнатура: save_students: dict, str -> None\n    Параметр students: словарь: номер студента -> его запись\n    Параметр filename: имя файла\n    Результат: нет (None)\n    Предусловие: нет\n    Побочные эффекты: файл filename записан заново\n    """\n    with open(filename, "w", encoding="utf-8") as f:\n        json.dump(students, f)', 'load_students': 'def load_students(filename: str) -> dict:\n    """\n    Загружает учёт студентов из файла, который записала save_students.\n\n    Сигнатура: load_students: str -> dict\n    Параметр filename: имя файла\n    Результат: тот же словарь, который сохранила save_students;\n        пустой словарь, если файла нет, он пустой или в нём не JSON\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    try:\n        with open(filename, "r", encoding="utf-8") as f:\n            return json.load(f)\n    except FileNotFoundError:\n        return {}'}, 'sample': {'save_students': ['students = {1001: {"name": "Анна"}}', 'save_students(students, "test_students.json")', 'check_equal(load_students("test_students.json"), students,', '            "сохранили и загрузили")'], 'load_students': ['students = {1001: {"name": "Анна"}}', 'save_students(students, "test_students.json")', 'check_equal(load_students("test_students.json"), students,', '            "сохранили и загрузили")']}}, {'part': 2, 'n': 1, 'title': 'Тесты для двоичного поиска', 'funcs': ['binary_search'], 'runs': [], 'named': ['binary_search'], 'cell': 'Дома. Задача 1 «Тесты для двоичного поиска»', 'given': {'binary_search': 'def binary_search(items: list, target: int) -> int:\n    """\n    Ищет число в отсортированном списке делением пополам.\n\n    Сигнатура: binary_search: list, int -> int\n    Параметр items: список целых чисел по возрастанию, без повторов\n    Параметр target: число, которое ищем\n    Результат: индекс target в items; -1, если target в items нет\n    Предусловие: items отсортирован по возрастанию, без повторов\n    Побочные эффекты: нет\n    """\n    left = 0\n    right = len(items) - 1\n    while left < right:\n        middle = (left + right) // 2\n        if items[middle] == target:\n            return middle\n        if items[middle] < target:\n            left = middle + 1\n        else:\n            right = middle - 1\n    return -1'}, 'bugs': 5, 'tested': ['binary_search'], 'testnames': [], 'note': True, 'cover': [{'when': 'a == []', 'what': 'пустой список', 'call': 'binary_search([], 5)', 'want': '-1'}, {'when': 'len(a) == 1 and b in a', 'what': 'один элемент, и это он', 'call': 'binary_search([5], 5)', 'want': '0'}, {'when': 'len(a) > 1 and b == a[0]', 'what': 'число стоит первым', 'call': 'binary_search([1, 3, 5, 7, 9], 1)', 'want': '0'}, {'when': 'len(a) > 1 and b == a[-1]', 'what': 'число стоит последним', 'call': 'binary_search([1, 3, 5, 7, 9], 9)', 'want': '4'}, {'when': 'len(a) > 1 and b not in a', 'what': 'числа в списке нет', 'call': 'binary_search([1, 3, 5, 7, 9], 4)', 'want': '-1'}]}, {'part': 2, 'n': 2, 'title': 'Парковка', 'funcs': ['parking_fee', 'parse_time'], 'runs': [{'in': ['2:15'], 'out': 'Время стоянки (часы:минуты): 2:15\nК оплате: 6 евро'}, {'in': ['0:20'], 'out': 'Время стоянки (часы:минуты): 0:20\nК оплате: 0 евро'}, {'in': ['abc'], 'out': 'Время стоянки (часы:минуты): abc\nНеверное время'}], 'named': ['parking_fee', 'parse_time'], 'cell': 'Дома. Задача 2 «Парковка»', 'calls': [{'call': 'parse_time("2:15")', 'want': '135'}, {'call': 'parse_time("abc")', 'want': 'None'}, {'call': 'parking_fee(135)', 'want': '6'}, {'call': 'parking_fee(20)', 'want': '0'}, {'call': 'parking_fee(30)', 'want': '0', 'said': 'Первые 30 минут бесплатно; больше 30 минут, но не больше 2 часов - 3 евро; больше 2, но не больше 6 часов - 6 евро; больше 6 часов, но не больше суток - 10 евро.', 'label': 'граница 30'}, {'call': 'parking_fee(31)', 'want': '3', 'said': 'Первые 30 минут бесплатно; больше 30 минут, но не больше 2 часов - 3 евро; больше 2, но не больше 6 часов - 6 евро; больше 6 часов, но не больше суток - 10 евро.', 'label': 'граница 31'}, {'call': 'parking_fee(120)', 'want': '3', 'said': 'Первые 30 минут бесплатно; больше 30 минут, но не больше 2 часов - 3 евро; больше 2, но не больше 6 часов - 6 евро; больше 6 часов, но не больше суток - 10 евро.', 'label': 'граница 120'}, {'call': 'parking_fee(121)', 'want': '6', 'said': 'Первые 30 минут бесплатно; больше 30 минут, но не больше 2 часов - 3 евро; больше 2, но не больше 6 часов - 6 евро; больше 6 часов, но не больше суток - 10 евро.', 'label': 'граница 121'}, {'call': 'parking_fee(360)', 'want': '6', 'said': 'Первые 30 минут бесплатно; больше 30 минут, но не больше 2 часов - 3 евро; больше 2, но не больше 6 часов - 6 евро; больше 6 часов, но не больше суток - 10 евро.', 'label': 'граница 360'}, {'call': 'parking_fee(361)', 'want': '10', 'said': 'Первые 30 минут бесплатно; больше 30 минут, но не больше 2 часов - 3 евро; больше 2, но не больше 6 часов - 6 евро; больше 6 часов, но не больше суток - 10 евро.', 'label': 'граница 361'}, {'call': 'parking_fee(1440)', 'want': '10', 'said': 'Первые 30 минут бесплатно; больше 30 минут, но не больше 2 часов - 3 евро; больше 2, но не больше 6 часов - 6 евро; больше 6 часов, но не больше суток - 10 евро.', 'label': 'ровно сутки'}, {'call': 'parking_fee(1441)', 'want': 'None', 'said': 'Для неправильного числа минут - не целого, отрицательного или больше суток - parking_fee возвращает None.', 'label': 'больше суток'}, {'call': 'parking_fee(-1)', 'want': 'None', 'said': 'Для неправильного числа минут - не целого, отрицательного или больше суток - parking_fee возвращает None.', 'label': 'отрицательное'}, {'call': 'parking_fee(2.5)', 'want': 'None', 'said': 'Для неправильного числа минут - не целого, отрицательного или больше суток - parking_fee возвращает None.', 'label': 'не целое'}, {'call': 'parse_time("1:05")', 'want': '65', 'said': 'Если в строке не два целых числа через двоеточие или минут больше 59, parse_time возвращает None.', 'label': 'час и 5 минут'}, {'call': 'parse_time("1:60")', 'want': 'None', 'said': 'Если в строке не два целых числа через двоеточие или минут больше 59, parse_time возвращает None.', 'label': 'минут больше 59'}, {'call': 'parse_time("2")', 'want': 'None', 'said': 'Если в строке не два целых числа через двоеточие или минут больше 59, parse_time возвращает None.', 'label': 'нет двоеточия'}], 'input': {'part': False, 'more': False, 'word': False}, 'bugs': 0, 'tested': ['parking_fee', 'parse_time'], 'testnames': [], 'negative': ['parking_fee', 'parse_time']}]},
+    'lab15': {'tasks': [{'part': 1, 'n': 1, 'title': 'Сокращённое имя', 'funcs': ['short_name'], 'runs': [], 'named': ['short_name'], 'cell': 'На занятии. Задача 1 «Сокращённое имя»', 'calls': [{'call': 'short_name("Иванов Иван Петрович")', 'want': "'Иванов И. П.'", 'said': 'Фамилия пишется с большой буквы, остальные её буквы маленькие; от имени и отчества остаются первые буквы - большие, с точкой.', 'label': 'три слова'}, {'call': 'short_name("Петрова Анна")', 'want': "'Петрова А.'", 'said': 'Фамилия пишется с большой буквы, остальные её буквы маленькие; от имени и отчества остаются первые буквы - большие, с точкой.', 'label': 'два слова'}, {'call': 'short_name("Кузнецов")', 'want': "'Кузнецов'", 'said': 'Фамилия пишется с большой буквы, остальные её буквы маленькие; от имени и отчества остаются первые буквы - большие, с точкой.', 'label': 'одна фамилия'}, {'call': 'short_name("иванов иван петрович")', 'want': "'Иванов И. П.'", 'said': 'Фамилия пишется с большой буквы, остальные её буквы маленькие; от имени и отчества остаются первые буквы - большие, с точкой.', 'label': 'маленькие буквы'}, {'call': 'short_name("КУЗНЕЦОВ ПЁТР")', 'want': "'Кузнецов П.'", 'said': 'Фамилия пишется с большой буквы, остальные её буквы маленькие; от имени и отчества остаются первые буквы - большие, с точкой.', 'label': 'большие буквы'}, {'call': 'short_name("иванов")', 'want': "'Иванов'", 'said': 'Фамилия пишется с большой буквы, остальные её буквы маленькие; от имени и отчества остаются первые буквы - большие, с точкой.', 'label': 'одна фамилия маленькими буквами'}, {'call': 'short_name("ИВАНОВ")', 'want': "'Иванов'", 'said': 'Фамилия пишется с большой буквы, остальные её буквы маленькие; от имени и отчества остаются первые буквы - большие, с точкой.', 'label': 'одна фамилия большими буквами'}, {'call': 'short_name("  Сидоров   Пётр  ")', 'want': "'Сидоров П.'", 'said': 'Лишние пробелы не должны мешать.', 'label': 'лишние пробелы'}, {'call': 'short_name("")', 'want': 'None', 'said': 'Если в строке нет слов или слов больше трёх, функция возвращает None.', 'label': 'пустая строка'}, {'call': 'short_name("   ")', 'want': 'None', 'said': 'Если в строке нет слов или слов больше трёх, функция возвращает None.', 'label': 'одни пробелы'}, {'call': 'short_name("Анна Мария Луиза Шмидт")', 'want': 'None', 'said': 'Если в строке нет слов или слов больше трёх, функция возвращает None.', 'label': 'четыре слова'}], 'bugs': 0, 'tested': ['short_name'], 'testnames': [], 'negative': ['short_name'], 'journal': 5}, {'part': 1, 'n': 2, 'title': 'От тестов к коду', 'funcs': ['bonus_points'], 'runs': [], 'named': ['bonus_points'], 'cell': 'На занятии. Задача 2 «От тестов к коду»', 'calls': [{'call': 'bonus_points(9.99, False)', 'want': '0', 'said': 'Так обещают тесты прошлого программиста.', 'label': 'меньше 10 евро'}, {'call': 'bonus_points(10, False)', 'want': '1', 'said': 'Так обещают тесты прошлого программиста.', 'label': 'ровно 10 евро'}, {'call': 'bonus_points(19.99, False)', 'want': '1', 'said': 'Так обещают тесты прошлого программиста.', 'label': 'почти 20 евро'}, {'call': 'bonus_points(105.5, True)', 'want': '20', 'said': 'Так обещают тесты прошлого программиста.', 'label': 'клиент клуба'}, {'call': 'bonus_points(-5, False)', 'want': 'None', 'said': 'Так обещают тесты прошлого программиста.', 'label': 'отрицательная сумма'}, {'call': 'bonus_points("20", False)', 'want': 'None', 'said': 'Так обещают тесты прошлого программиста.', 'label': 'строка вместо числа'}], 'bugs': 0, 'tested': ['bonus_points'], 'testnames': ['test_bonus_points'], 'negative': ['bonus_points'], 'start': {}}, {'part': 1, 'n': 3, 'title': 'От кода к спецификации', 'funcs': ['judge_score'], 'runs': [], 'named': ['judge_score'], 'cell': 'На занятии. Задача 3 «От кода к спецификации»', 'given': {'judge_score': 'def judge_score(scores: list) -> float:\n    if len(scores) < 3:\n        return None\n    total = sum(scores) - min(scores) - max(scores)\n    return total / (len(scores) - 2)'}, 'bugs': 0, 'tested': ['judge_score'], 'testnames': [], 'negative': ['judge_score']}, {'part': 1, 'n': 4, 'title': 'Файл от лектора: дроби', 'funcs': ['ggt', 'kuerzen', 'addieren'], 'runs': [], 'named': ['ggt', 'kuerzen', 'addieren'], 'cell': 'На занятии. Задача 4 «Файл от лектора: дроби»', 'bugs': 0, 'tested': ['ggt', 'kuerzen', 'addieren'], 'testnames': ['test__ggt', 'test_addieren', 'test_kuerzen'], 'start': {'ggt': 'def ggt(a: int, b: int) -> int:\n    """\n    Наибольший общий делитель двух целых чисел.\n\n    Signatur: ggt: int int -> int\n    Parameter a: целое число\n    Parameter b: целое число\n    Rückgabewert: наибольшее g > 0, на которое делятся и a, и b;\n        0, если a и b оба равны 0\n    Vorbedingung: Keine\n    Seiteneffekte: Keine\n    """\n    while b != 0:\n        r = a % b\n        a = b\n        b = r\n    return a', 'kuerzen': 'def kuerzen(z: int, n: int) -> tuple:\n    """\n    Сокращает дробь z/n.\n\n    Signatur: kuerzen: int int -> (int, int)\n    Parameter z: числитель\n    Parameter n: знаменатель\n    Rückgabewert: два целых числа x и y, такие что z/n = x/y,\n        у x и y нет общих делителей больше 1 и y > 0 (знак дроби\n        у числителя); None, если n равно 0\n    Vorbedingung: Keine\n    Seiteneffekte: Keine\n    """\n    pass', 'addieren': 'def addieren(z1: int, n1: int, z2: int, n2: int) -> tuple:\n    if n1 == 0 or n2 == 0:\n        return None\n    return kuerzen(z1 * n2 + z2 * n1, n1 * n2)'}}, {'part': 2, 'n': 1, 'title': 'Сделай тестируемой: счёт за свет', 'funcs': ['used_energy', 'energy_price'], 'runs': [{'in': ['1200', '1350', '1350', '1500'], 'out': 'Прошлые показания: 1200\nНовые показания: 1350\nРасход: 150 кВтч, к оплате: 52.50 евро\nВсего по всем счетам: 52.50 евро\nПрошлые показания: 1350\nНовые показания: 1500\nРасход: 150 кВтч, к оплате: 52.50 евро\nВсего по всем счетам: 105.00 евро'}], 'named': [], 'cell': 'Дома. Задача 1 «Сделай тестируемой: счёт за свет»', 'input': {'word': True}, 'bugs': 0, 'tested': ['used_energy', 'energy_price'], 'testnames': [], 'negative': ['used_energy', 'energy_price'], 'start': {}, 'old': {'bill': 'def bill():\n    global total\n    old = int(input("Прошлые показания: "))\n    new = int(input("Новые показания: "))\n    if new < old:\n        print("Ошибка: новые показания меньше прошлых")\n        return\n    used = new - old\n    if used <= 100:\n        price = used * 0.3\n    else:\n        price = 100 * 0.3 + (used - 100) * 0.45\n    total += price\n    print(f"Расход: {used} кВтч, к оплате: {price:.2f} евро")\n    print(f"Всего по всем счетам: {total:.2f} евро")'}}, {'part': 2, 'n': 2, 'title': 'Треугольник', 'funcs': ['parse_sides', 'triangle_kind'], 'runs': [{'in': ['3 4 5'], 'out': 'Стороны через пробел: 3 4 5\nТреугольник: разносторонний'}, {'in': ['1 2 3'], 'out': 'Стороны через пробел: 1 2 3\nИз таких отрезков треугольник не сложить'}, {'in': ['3 4'], 'out': 'Стороны через пробел: 3 4\nНужно три числа через пробел'}], 'named': ['parse_sides', 'triangle_kind'], 'cell': 'Дома. Задача 2 «Треугольник»', 'calls': [{'call': 'parse_sides("3 4 5")', 'want': '(3.0, 4.0, 5.0)', 'said': 'parse_sides возвращает кортеж из трёх чисел; если в строке не ровно три числа, она возвращает None.', 'label': 'три числа'}, {'call': 'parse_sides("3 4")', 'want': 'None', 'said': 'parse_sides возвращает кортеж из трёх чисел; если в строке не ровно три числа, она возвращает None.', 'label': 'два числа'}, {'call': 'parse_sides("3 4 a")', 'want': 'None', 'said': 'parse_sides возвращает кортеж из трёх чисел; если в строке не ровно три числа, она возвращает None.', 'label': 'не число'}, {'call': 'triangle_kind(1, 2, 3)', 'want': "'не треугольник'", 'said': 'Если один отрезок равен сумме двух других, это не треугольник; если какая-то длина не больше 0, triangle_kind возвращает None.', 'label': 'одна линия'}, {'call': 'triangle_kind(3, 1, 2)', 'want': "'не треугольник'", 'said': 'Если один отрезок равен сумме двух других, это не треугольник; если какая-то длина не больше 0, triangle_kind возвращает None.', 'label': 'одна линия, длинный первый'}, {'call': 'triangle_kind(0, 1, 1)', 'want': 'None', 'said': 'Если один отрезок равен сумме двух других, это не треугольник; если какая-то длина не больше 0, triangle_kind возвращает None.', 'label': 'нулевая длина'}, {'call': 'triangle_kind(1, 1, -1)', 'want': 'None', 'said': 'Если один отрезок равен сумме двух других, это не треугольник; если какая-то длина не больше 0, triangle_kind возвращает None.', 'label': 'отрицательная длина'}], 'input': {'part': False, 'more': False, 'word': False}, 'bugs': 0, 'tested': ['parse_sides', 'triangle_kind'], 'testnames': [], 'negative': ['parse_sides', 'triangle_kind']}]},
+    'lab16': {'tasks': [{'part': 1, 'n': 1, 'title': 'Знакомство', 'funcs': [], 'runs': [{'in': [], 'out': 'Привет, меня зовут Курт. Мой возраст: 20.\nПривет, меня зовут Анна. Мой возраст: 19.\nПривет, меня зовут Курт. Мой возраст: 21.\nПривет, меня зовут Анна. Мой возраст: 19.', 'uses': {'introduce': 1, 'birthday': 2}}], 'named': [], 'cell': 'На занятии. Задача 1 «Знакомство»', 'classes': {'Person': {'init': ['name', 'age'], 'attrs': {'name': 'name', 'age': 'age'}, 'methods': {'introduce': {'params': [], 'returns': False, 'bool': False, 'changes': []}, 'birthday': {'params': [], 'returns': False, 'bool': False, 'changes': ['age']}}, 'str': False, 'sample': 'Person("Курт", 20)', 'about': {'name': 'имя', 'age': 'возраст', 'introduce': 'печатает приветствие: Привет, меня зовут Курт. Мой возраст: 20.', 'birthday': 'день рождения: возраст становится больше на 1'}, 'used': ['birthday', 'introduce']}}, 'objects': [{'do': 'person = Person("Лев", 30)', 'cls': 'Person'}, {'ask': 'person.name', 'why': 'Имя из скобок должно лежать в атрибуте name.', 'cls': 'Person', 'want': "'Лев'"}, {'ask': 'person.age', 'why': 'Возраст из скобок должен лежать в атрибуте age.', 'cls': 'Person', 'want': '30'}, {'shows': 'person.introduce()', 'why': 'Приветствие - как в листе, с именем и возрастом этого человека.', 'cls': 'Person', 'want': 'Привет, меня зовут Лев. Мой возраст: 30.'}, {'do': 'person.birthday()', 'move': 1, 'cls': 'Person'}, {'ask': 'person.age', 'why': 'После дня рождения возраст больше на 1. Новое число нужно записать в объект.', 'cls': 'Person', 'want': '31'}, {'shows': 'person.introduce()', 'why': 'После дня рождения приветствие показывает новый возраст.', 'cls': 'Person', 'want': 'Привет, меня зовут Лев. Мой возраст: 31.'}]}, {'part': 1, 'n': 2, 'title': 'Мероприятие', 'funcs': [], 'runs': [{'in': [], 'out': 'Концерт: свободно 5 из 5\nTrue\nКонцерт: свободно 2 из 5\nFalse\n2', 'uses': {'free_places': 0, 'book': 1}}], 'named': [], 'cell': 'На занятии. Задача 2 «Мероприятие»', 'classes': {'Event': {'init': ['title', 'places'], 'attrs': {'title': 'title', 'places': 'places', 'booked': '0'}, 'methods': {'free_places': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'book': {'params': ['count'], 'returns': True, 'bool': True, 'changes': ['booked']}}, 'str': True, 'sample': 'Event("Концерт", 5)', 'about': {'title': 'название', 'places': 'сколько мест всего', 'booked': 'сколько мест занято', 'free_places': 'возвращает, сколько мест свободно', 'book': 'бронирует count мест и возвращает True. Если столько свободных мест нет, ничего не меняет и возвращает False', '__str__': 'печатает строку вида Концерт: свободно 5 из 5'}, 'used': ['book', 'free_places']}}, 'objects': [{'do': 'party = Event("Вечеринка", 5)', 'cls': 'Event'}, {'ask': 'party.free_places()', 'why': 'У нового мероприятия свободны все места: свободно = всего минус занято.', 'cls': 'Event', 'want': '5'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Из 5 мест просят 2 - бронь должна пройти, ответ True.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.booked', 'why': 'Бронь прошла: в booked лежит, сколько мест занято, - 2.', 'cls': 'Event', 'want': '2'}, {'ask': 'party.free_places()', 'why': 'Бронь прошла: 2 места из 5 заняты, свободно должно стать 3.', 'cls': 'Event', 'want': '3'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Свободно 3 места, просят 2 - бронь должна пройти.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.free_places()', 'why': 'Две брони по 2 места - занято 4. Новая бронь прибавляется к старой, а не заменяет её.', 'cls': 'Event', 'want': '1'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Осталось 1 место, просят 2 - бронь не проходит, ответ False.', 'cls': 'Event', 'want': 'False'}, {'ask': 'party.free_places()', 'why': 'Бронь не прошла - значит, и мест занято столько же. Сначала проверка, потом изменение.', 'cls': 'Event', 'want': '1'}, {'ask': 'party.book(1)', 'move': 1, 'why': 'Осталось 1 место и просят 1 - это ещё можно: отказ, только когда просят больше, чем есть.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.free_places()', 'why': 'Последнее место занято, свободно 0.', 'cls': 'Event', 'want': '0'}, {'shows': 'print(party)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Event', 'want': 'Вечеринка: свободно 0 из 5'}], 'program': True}, {'part': 1, 'n': 3, 'title': 'Касса', 'funcs': [], 'runs': [{'in': ['1', '4', '1', '2', '7', '0'], 'out': '1 Концерт: свободно 5 из 5\n2 Театр: свободно 3 из 3\n3 Кино: свободно 10 из 10\nНомер (0 - конец): 1\nСколько билетов: 4\nБилеты проданы.\nНомер (0 - конец): 1\nСколько билетов: 2\nСтолько мест нет.\nНомер (0 - конец): 7\nТакого мероприятия нет.\nНомер (0 - конец): 0\n1 Концерт: свободно 1 из 5\n2 Театр: свободно 3 из 3\n3 Кино: свободно 10 из 10', 'asks': [3, 4, 6, 7, 9, 11], 'uses': {'book': 5}}], 'named': [], 'cell': 'На занятии. Задача 3 «Касса»', 'classes': {'Event': {'init': ['title', 'places'], 'attrs': {'title': 'title', 'places': 'places', 'booked': '0'}, 'methods': {'free_places': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'book': {'params': ['count'], 'returns': True, 'bool': True, 'changes': ['booked']}}, 'str': True, 'sample': 'Event("Концерт", 5)', 'about': {'title': 'название', 'places': 'сколько мест всего', 'booked': 'сколько мест занято', 'free_places': 'возвращает, сколько мест свободно', 'book': 'бронирует count мест и возвращает True. Если столько свободных мест нет, ничего не меняет и возвращает False', '__str__': 'печатает строку вида Концерт: свободно 5 из 5'}, 'used': ['book']}}, 'objects': [{'do': 'party = Event("Вечеринка", 5)', 'cls': 'Event'}, {'ask': 'party.free_places()', 'why': 'У нового мероприятия свободны все места: свободно = всего минус занято.', 'cls': 'Event', 'want': '5'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Из 5 мест просят 2 - бронь должна пройти, ответ True.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.booked', 'why': 'Бронь прошла: в booked лежит, сколько мест занято, - 2.', 'cls': 'Event', 'want': '2'}, {'ask': 'party.free_places()', 'why': 'Бронь прошла: 2 места из 5 заняты, свободно должно стать 3.', 'cls': 'Event', 'want': '3'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Свободно 3 места, просят 2 - бронь должна пройти.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.free_places()', 'why': 'Две брони по 2 места - занято 4. Новая бронь прибавляется к старой, а не заменяет её.', 'cls': 'Event', 'want': '1'}, {'ask': 'party.book(2)', 'move': 1, 'why': 'Осталось 1 место, просят 2 - бронь не проходит, ответ False.', 'cls': 'Event', 'want': 'False'}, {'ask': 'party.free_places()', 'why': 'Бронь не прошла - значит, и мест занято столько же. Сначала проверка, потом изменение.', 'cls': 'Event', 'want': '1'}, {'ask': 'party.book(1)', 'move': 1, 'why': 'Осталось 1 место и просят 1 - это ещё можно: отказ, только когда просят больше, чем есть.', 'cls': 'Event', 'want': 'True'}, {'ask': 'party.free_places()', 'why': 'Последнее место занято, свободно 0.', 'cls': 'Event', 'want': '0'}, {'shows': 'print(party)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Event', 'want': 'Вечеринка: свободно 0 из 5'}], 'copied': True, 'whole_input': True, 'input': {'word': True}}, {'part': 2, 'n': 1, 'title': 'Карты столовой', 'funcs': [], 'runs': [{'in': ['1', '3', '102', '5', '2', '102', '10', '3', '102', '5', '1', '0'], 'out': '1 - все карты, 2 - пополнить, 3 - оплатить, 0 - выход\nКоманда: 1\n101 Анна: 12 евро\n102 Борис: 3 евро\n103 Вера: 20 евро\nКоманда: 3\nНомер карты: 102\nСумма: 5\nНе хватает денег.\nКоманда: 2\nНомер карты: 102\nСумма: 10\nКарта пополнена.\nКоманда: 3\nНомер карты: 102\nСумма: 5\nОплачено.\nКоманда: 1\n101 Анна: 12 евро\n102 Борис: 8 евро\n103 Вера: 20 евро\nКоманда: 0', 'asks': [1, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 21], 'uses': {'pay': 8, 'top_up': 12}}, {'in': ['3', '105', '0'], 'out': '1 - все карты, 2 - пополнить, 3 - оплатить, 0 - выход\nКоманда: 3\nНомер карты: 105\nТакой карты нет.\nКоманда: 0', 'asks': [1, 2, 4]}], 'named': [], 'cell': 'Дома. Задача 1 «Карты столовой»', 'classes': {'Card': {'init': ['owner', 'balance'], 'attrs': {'owner': 'owner', 'balance': 'balance'}, 'methods': {'top_up': {'params': ['amount'], 'returns': False, 'bool': False, 'changes': ['balance']}, 'pay': {'params': ['price'], 'returns': True, 'bool': True, 'changes': ['balance']}}, 'str': True, 'sample': 'Card("Анна", 12)', 'about': {'owner': 'имя владельца', 'balance': 'сколько евро на карте', 'top_up': 'пополняет карту на amount евро', 'pay': 'оплачивает покупку и возвращает True. Если денег на карте не хватает, ничего не меняет и возвращает False', '__str__': 'печатает строку вида Анна: 12 евро'}, 'used': ['pay', 'top_up']}}, 'objects': [{'do': 'card = Card("Лев", 10)', 'cls': 'Card'}, {'ask': 'card.balance', 'why': 'Сумма из скобок должна лежать в атрибуте balance.', 'cls': 'Card', 'want': '10'}, {'do': 'card.top_up(5)', 'move': 1, 'cls': 'Card'}, {'ask': 'card.balance', 'why': 'Было 10 евро, пополнили на 5 - стало 15. Новая сумма прибавляется к старой.', 'cls': 'Card', 'want': '15'}, {'ask': 'card.pay(4)', 'move': 1, 'why': 'На карте 15 евро, покупка за 4 проходит, ответ True.', 'cls': 'Card', 'want': 'True'}, {'ask': 'card.balance', 'why': 'Покупка прошла: 15 минус 4.', 'cls': 'Card', 'want': '11'}, {'ask': 'card.pay(20)', 'move': 1, 'why': 'На карте 11 евро, покупка за 20 не проходит, ответ False.', 'cls': 'Card', 'want': 'False'}, {'ask': 'card.balance', 'why': 'Покупка не прошла - деньги остались на карте. Сначала проверка, потом изменение.', 'cls': 'Card', 'want': '11'}, {'ask': 'card.pay(11)', 'move': 1, 'why': 'На карте 11 евро и покупка за 11 - денег ровно хватает, отказа быть не должно.', 'cls': 'Card', 'want': 'True'}, {'ask': 'card.balance', 'why': 'Потратили всё, на карте 0.', 'cls': 'Card', 'want': '0'}, {'shows': 'print(card)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Card', 'want': 'Лев: 0 евро'}], 'whole_input': True, 'input': {'word': True}}]},
+    'lab17': {'tasks': [{'part': 1, 'n': 1, 'title': 'Личные данные', 'funcs': [], 'runs': [{'in': [], 'out': 'Курт, возраст: 20\nTrue\nFalse\nFalse\nКурт 21', 'uses': {'set_age': 1, 'get_name': 4, 'get_age': 4}}], 'named': [], 'cell': 'На занятии. Задача 1 «Личные данные»', 'classes': {'Person': {'init': ['name', 'age'], 'attrs': {'__name': 'name', '__age': 'age'}, 'methods': {'get_name': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'get_age': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'set_age': {'params': ['age'], 'returns': True, 'bool': True, 'changes': ['__age']}}, 'str': True, 'sample': 'Person("Курт", 20)', 'about': {'__name': 'имя', '__age': 'возраст', 'get_name': 'возвращает имя', 'get_age': 'возвращает возраст', 'set_age': 'меняет возраст и возвращает True. Возраст бывает от 0 до 120: другое число метод не записывает и возвращает False', '__str__': 'печатает строку вида Курт, возраст: 20'}, 'used': ['get_age', 'get_name', 'set_age']}}, 'objects': [{'do': 'person = Person("Лев", 30)', 'cls': 'Person'}, {'ask': 'person.get_name()', 'why': 'Геттер возвращает имя, которое передали при создании.', 'cls': 'Person', 'want': "'Лев'"}, {'ask': 'person.get_age()', 'why': 'Геттер возвращает возраст, который передали при создании.', 'cls': 'Person', 'want': '30'}, {'ask': 'person.set_age(31)', 'move': 1, 'why': '31 - правильный возраст: метод записывает его и отвечает True.', 'cls': 'Person', 'want': 'True'}, {'ask': 'person.get_age()', 'why': 'После set_age(31) возраст стал 31: новое значение лежит в закрытом атрибуте.', 'cls': 'Person', 'want': '31'}, {'ask': 'person.set_age(-1)', 'move': 1, 'why': 'Возраст меньше 0 не бывает: проверка до записи, ответ False.', 'cls': 'Person', 'want': 'False'}, {'ask': 'person.set_age(121)', 'move': 1, 'why': 'По листу возраст не больше 120: проверка до записи, ответ False.', 'cls': 'Person', 'want': 'False'}, {'ask': 'person.get_age()', 'why': 'Метод отказал - значит, и возраст остался прежним. Сначала проверка, потом запись.', 'cls': 'Person', 'want': '31'}, {'ask': 'person.set_age(0)', 'move': 1, 'why': '0 - ещё правильный возраст: по листу он от 0 до 120.', 'cls': 'Person', 'want': 'True'}, {'ask': 'person.set_age(120)', 'move': 1, 'why': '120 - ещё правильный возраст: по листу он от 0 до 120.', 'cls': 'Person', 'want': 'True'}, {'shows': 'print(person)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Person', 'want': 'Лев, возраст: 120'}], 'program': True}, {'part': 1, 'n': 2, 'title': 'Электронная очередь', 'funcs': [], 'runs': [{'in': ['Anna', 'Boris', 'Vera', ''], 'out': 'Имя: Anna\nТалон 1: Anna\nИмя: Boris\nТалон 2: Boris\nИмя: Vera\nТалон 3: Vera\nИмя: \nВыдано талонов: 3', 'asks': [0, 2, 4, 6]}], 'named': [], 'cell': 'На занятии. Задача 2 «Электронная очередь»', 'classes': {'Ticket': {'init': ['name'], 'attrs': {'__number': 'Ticket.count', '__name': 'name'}, 'methods': {}, 'str': True, 'sample': 'Ticket("Anna")', 'about': {'count': 'атрибут класса: сколько талонов уже выдано', '__number': 'номер талона', '__name': 'имя посетителя', '__str__': 'печатает строку вида Талон 1: Anna'}, 'used': [], 'common': {'count': '0'}}}, 'objects': [{'do': 'first = Ticket("Лев")', 'cls': 'Ticket'}, {'shows': 'print(first)', 'why': 'Первый талон получает номер 1: сначала счётчик становится больше на 1, потом он и есть номер.', 'cls': 'Ticket', 'want': 'Талон 1: Лев'}, {'do': 'second = Ticket("Мия")', 'move': 1, 'cls': 'Ticket'}, {'shows': 'print(second)', 'why': 'Номера идут по порядку: у второго талона 2. Счётчик один на весь класс.', 'cls': 'Ticket', 'want': 'Талон 2: Мия'}, {'shows': 'print(first)', 'why': 'Номер первого талона не меняется, когда выдают второй: он лежит в самом объекте.', 'cls': 'Ticket', 'want': 'Талон 1: Лев'}, {'ask': 'Ticket.count', 'why': 'Выдано два талона. Общий счётчик лежит в самом классе.', 'cls': 'Ticket', 'want': '2'}]}, {'part': 1, 'n': 3, 'title': 'Шаги за день', 'funcs': [], 'runs': [{'in': [], 'out': '14000 шагов\nTrue\nFalse\nTrue\n20000 шагов\n6000 шагов'}], 'named': [], 'cell': 'На занятии. Задача 3 «Шаги за день»', 'classes': {'Steps': {'init': ['count'], 'attrs': {'__count': 'count'}, 'methods': {}, 'str': True, 'sample': 'Steps(6000)', 'about': {'__count': 'число шагов', '__add__': 'новый объект Steps: шаги за два дня вместе', '__eq__': 'True, если шагов поровну, иначе False', '__lt__': 'True, если в первый день шагов меньше, иначе False', '__str__': 'печатает строку вида 6000 шагов'}, 'used': [], 'ops': ['__add__', '__eq__', '__lt__']}}, 'objects': [{'do': 'first = Steps(100)', 'cls': 'Steps'}, {'do': 'second = Steps(50)', 'cls': 'Steps'}, {'do': 'third = Steps(100)', 'cls': 'Steps'}, {'shows': 'print(first)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Steps', 'want': '100 шагов'}, {'shows': 'print(first + second)', 'why': 'Сумма - новый объект Steps, поэтому он печатается как все: с тем же словом.', 'cls': 'Steps', 'want': '150 шагов'}, {'shows': 'print(first)', 'why': 'Сложение не меняет сами объекты: в первом по-прежнему 100.', 'cls': 'Steps', 'want': '100 шагов'}, {'ask': 'first == third', 'why': 'Шагов поровну, 100 и 100, - ответ True.', 'cls': 'Steps', 'want': 'True'}, {'ask': 'first == second', 'why': '100 и 50 - не поровну, ответ False.', 'cls': 'Steps', 'want': 'False'}, {'ask': 'second < first', 'why': '50 меньше 100, ответ True.', 'cls': 'Steps', 'want': 'True'}, {'ask': 'first < second', 'why': '100 не меньше 50, ответ False.', 'cls': 'Steps', 'want': 'False'}, {'ask': 'first < third', 'why': '100 и 100: поровну - это не меньше, ответ False.', 'cls': 'Steps', 'want': 'False'}], 'program': True}, {'part': 2, 'n': 1, 'title': 'Прокат самокатов', 'funcs': [], 'runs': [{'in': ['1', '2', '2', '20', '3', '2', '2', '2', '20', '1', '0'], 'out': '1 - все самокаты, 2 - поездка, 3 - зарядка, 0 - выход\nКоманда: 1\n1 Молния: 80 %\n2 Ветер: 15 %\n3 Комета: 40 %\nКоманда: 2\nНомер самоката: 2\nМинут: 20\nЗаряда не хватит.\nКоманда: 3\nНомер самоката: 2\nСамокат заряжен.\nКоманда: 2\nНомер самоката: 2\nМинут: 20\nПоехали. Осталось заряда: 80\nКоманда: 1\n1 Молния: 80 %\n2 Ветер: 80 %\n3 Комета: 40 %\nКоманда: 0', 'asks': [1, 5, 6, 7, 9, 10, 12, 13, 14, 16, 20], 'uses': {'ride': 8, 'recharge': 11, 'get_charge': 15}}, {'in': ['2', '7', '0'], 'out': '1 - все самокаты, 2 - поездка, 3 - зарядка, 0 - выход\nКоманда: 2\nНомер самоката: 7\nТакого самоката нет.\nКоманда: 0', 'asks': [1, 2, 4]}], 'named': [], 'cell': 'Дома. Задача 1 «Прокат самокатов»', 'classes': {'Scooter': {'init': ['title', 'charge'], 'attrs': {'__title': 'title', '__charge': 'charge'}, 'methods': {'get_charge': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'ride': {'params': ['minutes'], 'returns': True, 'bool': True, 'changes': ['__charge']}, 'recharge': {'params': [], 'returns': False, 'bool': False, 'changes': ['__charge']}}, 'str': True, 'sample': 'Scooter("Молния", 80)', 'about': {'__title': 'название', '__charge': 'заряд батареи, от 0 до 100', 'get_charge': 'возвращает заряд', 'ride': 'поездка: каждая минута отнимает 1 % заряда. Возвращает True. Если заряда не хватает, ничего не меняет и возвращает False', 'recharge': 'заряжает батарею до 100 %', '__str__': 'печатает строку вида Молния: 80 %'}, 'used': ['get_charge', 'recharge', 'ride']}}, 'objects': [{'do': 'scooter = Scooter("Ракета", 30)', 'cls': 'Scooter'}, {'ask': 'scooter.get_charge()', 'why': 'Геттер возвращает заряд, который передали при создании.', 'cls': 'Scooter', 'want': '30'}, {'ask': 'scooter.ride(10)', 'move': 1, 'why': 'Заряда 30, поездка на 10 минут проходит, ответ True.', 'cls': 'Scooter', 'want': 'True'}, {'ask': 'scooter.get_charge()', 'why': 'Поездка прошла: 30 минус 10.', 'cls': 'Scooter', 'want': '20'}, {'ask': 'scooter.ride(21)', 'move': 1, 'why': 'Заряда 20, а минут 21 - поездка не проходит, ответ False.', 'cls': 'Scooter', 'want': 'False'}, {'ask': 'scooter.get_charge()', 'why': 'Поездка не прошла - заряд прежний. Сначала проверка, потом изменение.', 'cls': 'Scooter', 'want': '20'}, {'ask': 'scooter.ride(20)', 'move': 1, 'why': 'Заряда 20 и минут 20 - его ровно хватает, отказа быть не должно.', 'cls': 'Scooter', 'want': 'True'}, {'ask': 'scooter.get_charge()', 'why': 'Проехали на весь заряд, осталось 0.', 'cls': 'Scooter', 'want': '0'}, {'do': 'scooter.recharge()', 'move': 1, 'cls': 'Scooter'}, {'ask': 'scooter.get_charge()', 'why': 'Батарея была пустой, после зарядки в ней 100.', 'cls': 'Scooter', 'want': '100'}, {'ask': 'scooter.ride(40)', 'move': 1, 'why': 'Заряда 100, поездка на 40 минут проходит, ответ True.', 'cls': 'Scooter', 'want': 'True'}, {'do': 'scooter.recharge()', 'move': 1, 'cls': 'Scooter'}, {'ask': 'scooter.get_charge()', 'why': 'После зарядки ровно 100: к старому заряду ничего не прибавляют, его заменяют.', 'cls': 'Scooter', 'want': '100'}, {'shows': 'print(scooter)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Scooter', 'want': 'Ракета: 100 %'}], 'whole_input': True, 'input': {'word': True}}]},
+    'lab18': {'tasks': [{'part': 1, 'n': 1, 'title': 'Студент', 'funcs': [], 'runs': [{'in': [], 'out': 'Курт, возраст: 20\nАнна, возраст: 19, номер: 1024\nTrue\nАнна, возраст: 20, номер: 1024\nАнна 1024', 'uses': {'get_number': 4}}], 'named': [], 'cell': 'На занятии. Задача 1 «Студент»', 'classes': {'Student': {'init': ['name', 'age', 'number'], 'attrs': {'__number': 'number'}, 'methods': {'get_number': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Student("Анна", 19, 1024)', 'about': {'__number': 'номер студенческого билета', 'get_number': 'возвращает номер', '__str__': 'печатает строку вида Анна, возраст: 19, номер: 1024'}, 'used': ['get_number'], 'parent': 'Person', 'up': ['name', 'age']}}, 'objects': [{'do': 'student = Student("Лев", 30, 77)', 'cls': 'Student'}, {'ask': 'student.get_number()', 'why': 'Номер, который передали при создании, лежит в закрытом атрибуте наследника.', 'cls': 'Student', 'want': '77'}, {'ask': 'student.get_name()', 'why': 'Имя записывает родитель: super().__init__ передаёт ему имя и возраст.', 'cls': 'Student', 'want': "'Лев'"}, {'ask': 'student.get_age()', 'why': 'Возраст записывает родитель: super().__init__ передаёт ему имя и возраст, в этом порядке.', 'cls': 'Student', 'want': '30'}, {'ask': 'student.set_age(121)', 'move': 1, 'why': 'Проверка возраста досталась от Person: 121 она не пропускает.', 'cls': 'Student', 'want': 'False'}, {'ask': 'student.set_age(31)', 'move': 1, 'why': 'Проверка возраста досталась от Person: 31 - правильный возраст.', 'cls': 'Student', 'want': 'True'}, {'ask': 'student.get_age()', 'why': 'После set_age(31) возраст стал 31.', 'cls': 'Student', 'want': '31'}, {'shows': 'print(student)', 'why': 'Строка из Person и ещё номер. Сверь её с листом буква в букву.', 'cls': 'Student', 'want': 'Лев, возраст: 31, номер: 77'}], 'given_classes': {'Person': 'class Person:\n    def __init__(self, name, age):\n        self.__name = name\n        self.__age = age\n\n    def get_name(self):\n        return self.__name\n\n    def get_age(self):\n        return self.__age\n\n    def set_age(self, age):\n        if age < 0 or age > 120:\n            return False\n        self.__age = age\n        return True\n\n    def __str__(self):\n        return f"{self.__name}, возраст: {self.__age}"'}, 'keep_class': True, 'program': True}, {'part': 1, 'n': 2, 'title': 'Фигуры', 'funcs': [], 'runs': [{'in': [], 'out': 'Прямоугольник 3 x 4\nПлощадь: 12\nПериметр: 14\nКвадрат со стороной 5\nПлощадь: 25\nПериметр: 20\nПрямоугольник 10 x 2\nПлощадь: 20\nПериметр: 24\nОбщая площадь: 57', 'uses': {'area': 1, 'perimeter': 2}}], 'named': [], 'cell': 'На занятии. Задача 2 «Фигуры»', 'classes': {'Rectangle': {'init': ['width', 'height'], 'attrs': {'__width': 'width', '__height': 'height'}, 'methods': {'get_width': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'area': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'perimeter': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Rectangle(3, 4)', 'about': {'__width': 'ширина', '__height': 'высота; оба числа передают при создании: Rectangle(3, 4)', 'get_width': 'возвращает ширину', 'area': 'возвращает площадь: ширина, умноженная на высоту', 'perimeter': 'возвращает периметр: сумму длин всех четырёх сторон', '__str__': 'печатает строку вида Прямоугольник 3 x 4'}, 'used': ['area', 'perimeter']}, 'Square': {'init': ['side'], 'attrs': {}, 'methods': {}, 'str': True, 'sample': 'Square(5)', 'about': {'__init__': 'при создании передают одно число, длину стороны', '__str__': 'печатает строку вида Квадрат со стороной 5'}, 'used': [], 'parent': 'Rectangle', 'up': ['side', 'side']}}, 'objects': [{'do': 'figure = Rectangle(2, 5)', 'cls': 'Rectangle'}, {'ask': 'figure.get_width()', 'why': 'Первое число в скобках - ширина.', 'cls': 'Rectangle', 'want': '2'}, {'ask': 'figure.area()', 'why': 'Площадь - ширина, умноженная на высоту: 2 * 5.', 'cls': 'Rectangle', 'want': '10'}, {'ask': 'figure.perimeter()', 'why': 'Периметр - сумма всех четырёх сторон: 2 + 5 + 2 + 5.', 'cls': 'Rectangle', 'want': '14'}, {'shows': 'print(figure)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Rectangle', 'want': 'Прямоугольник 2 x 5'}, {'do': 'square = Square(6)', 'cls': 'Square'}, {'ask': 'square.get_width()', 'why': 'Ширина квадрата - его сторона. Её записывает родитель: super().__init__ передаёт ему ширину и высоту.', 'cls': 'Square', 'want': '6'}, {'ask': 'square.area()', 'why': 'Сторона 6: и ширина, и высота у квадрата по 6, площадь 6 * 6. Считает её родитель.', 'cls': 'Square', 'want': '36'}, {'ask': 'square.perimeter()', 'why': 'Четыре стороны по 6. Считает периметр родитель.', 'cls': 'Square', 'want': '24'}, {'shows': 'print(square)', 'why': 'У квадрата свой __str__. Сверь строку с листом буква в букву.', 'cls': 'Square', 'want': 'Квадрат со стороной 6'}]}, {'part': 1, 'n': 3, 'title': 'Автобус', 'funcs': [], 'runs': [], 'named': [], 'cell': 'На занятии. Задача 3 «Автобус»', 'classes': {}, 'objects': [{'do': 'bus = Bus(10)', 'cls': 'Bus'}, {'ask': 'bus.enter(4)', 'move': 1, 'why': 'В автобусе 10 мест, входят 4 - места хватает, ответ True.', 'cls': 'Bus', 'want': 'True'}, {'ask': 'bus.get_people()', 'why': 'Вошли 4 - в автобусе 4 пассажира.', 'cls': 'Bus', 'want': '4'}, {'ask': 'bus.enter(7)', 'move': 1, 'why': 'Свободно 6 мест, а хотят войти 7 - ответ False.', 'cls': 'Bus', 'want': 'False'}, {'ask': 'bus.get_people()', 'why': 'Метод отказал, значит, никто не вошёл: пассажиров столько же. Сначала проверка, потом изменение.', 'cls': 'Bus', 'want': '4'}, {'ask': 'bus.enter(6)', 'move': 1, 'why': 'Свободно 6 мест, хотят войти 6 - это ещё можно: отказ, только когда мест не хватает.', 'cls': 'Bus', 'want': 'True'}, {'ask': 'bus.get_people()', 'why': 'Автобус полный: 10 пассажиров.', 'cls': 'Bus', 'want': '10'}, {'ask': 'bus.leave(3)', 'move': 1, 'why': 'В автобусе 10 человек, выходят 3 - ответ True.', 'cls': 'Bus', 'want': 'True'}, {'ask': 'bus.get_people()', 'why': 'Вышли 3 из 10 - осталось 7.', 'cls': 'Bus', 'want': '7'}, {'ask': 'bus.leave(8)', 'move': 1, 'why': 'В автобусе 7 человек, 8 выйти не могут - ответ False.', 'cls': 'Bus', 'want': 'False'}, {'ask': 'bus.get_people()', 'why': 'Метод отказал, значит, никто не вышел: по-прежнему 7.', 'cls': 'Bus', 'want': '7'}, {'ask': 'bus.leave(7)', 'move': 1, 'why': 'Выходят все 7 - это можно, ответ True.', 'cls': 'Bus', 'want': 'True'}, {'ask': 'bus.get_people()', 'why': 'Вышли все, автобус пустой.', 'cls': 'Bus', 'want': '0'}], 'given_classes': {'Bus': 'class Bus:\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        """\n        Показывает, сколько пассажиров в автобусе.\n\n        Сигнатура: get_people: -> int\n        Результат: число пассажиров\n        Предусловие: нет\n        Побочные эффекты: нет\n        """\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        """\n        Впускает пассажиров.\n\n        Сигнатура: enter: int -> bool\n        Параметр count: сколько человек хотят войти\n        Результат: True, если вошли все; False, если столько\n            свободных мест нет\n        Предусловие: count > 0\n        Побочные эффекты: при True пассажиров становится больше\n            на count, при False их число не меняется\n        """\n        self.__people = self.__people + count\n        if self.__people > self.__places:\n            return False\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True'}, 'class_tests': {'cls': 'Bus', 'test': 'test_bus', 'getter': 'get_people', 'object': 'bus = Bus(10)', 'methods': ['enter', 'leave'], 'bug': 'enter', 'docs': ['Bus', 'leave'], 'right': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'wrong': {'enter': {'answer_yes': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return None\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'state_yes': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'answer_no': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return True\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'state_no': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        self.__people = self.__people + count\n        if self.__people > self.__places:\n            return False\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n', 'edge': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count >= self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n'}, 'leave': {'answer_yes': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        self.__people = self.__people - count\n        return None\n', 'state_yes': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return False\n        return True\n', 'answer_no': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count > self.__people:\n            return True\n        self.__people = self.__people - count\n        return True\n', 'state_no': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        self.__people = self.__people - count\n        if self.__people < 0:\n            return False\n        return True\n', 'edge': 'class Bus:\n\n    def __init__(self, places: int):\n        self.__places = places\n        self.__people = 0\n\n    def get_people(self) -> int:\n        return self.__people\n\n    def enter(self, count: int) -> bool:\n        if self.__people + count > self.__places:\n            return False\n        self.__people = self.__people + count\n        return True\n\n    def leave(self, count: int) -> bool:\n        if count >= self.__people:\n            return False\n        self.__people = self.__people - count\n        return True\n'}}, 'steps': [['bus.enter(4)', 'True']], 'samples': {'enter': {'yes': 'bus.enter(4)', 'no': 'bus.enter(20)'}, 'leave': {'yes': 'bus.leave(1)', 'no': 'bus.leave(20)'}}, 'words': {'enter': {'yes': 'места хватает', 'no': 'мест не хватает', 'edge': 'заняты ровно все места'}, 'leave': {'yes': 'пассажиры выходят', 'no': 'столько пассажиров нет', 'edge': 'вышли ровно все'}}}, 'bugs': 0}, {'part': 2, 'n': 1, 'title': 'Посылки', 'funcs': [], 'runs': [{'in': ['1', '2', 'Vera', '5', '12', '1', '0'], 'out': '1 - все посылки, 2 - новая посылка, 0 - выход\nКоманда: 1\n1 Анна, 3 кг\nЦена: 6\n2 Борис, 2 кг, срочно за 24 ч\nЦена: 14\nВсего: 20\nКоманда: 2\nКому: Vera\nВес, кг: 5\nЗа сколько часов (0 - не срочно): 12\nЗаписана посылка 3\nКоманда: 1\n1 Анна, 3 кг\nЦена: 6\n2 Борис, 2 кг, срочно за 24 ч\nЦена: 14\n3 Vera, 5 кг, срочно за 12 ч\nЦена: 20\nВсего: 40\nКоманда: 0', 'asks': [1, 7, 8, 9, 10, 12, 20], 'uses': {'cost': 3}}, {'in': ['2', 'Lev', '1', '0', '1', '0'], 'out': '1 - все посылки, 2 - новая посылка, 0 - выход\nКоманда: 2\nКому: Lev\nВес, кг: 1\nЗа сколько часов (0 - не срочно): 0\nЗаписана посылка 3\nКоманда: 1\n1 Анна, 3 кг\nЦена: 6\n2 Борис, 2 кг, срочно за 24 ч\nЦена: 14\n3 Lev, 1 кг\nЦена: 2\nВсего: 22\nКоманда: 0', 'asks': [1, 2, 3, 4, 6, 14], 'uses': {'cost': 8}}], 'named': [], 'cell': 'Дома. Задача 1 «Посылки»', 'classes': {'Parcel': {'init': ['name', 'weight'], 'attrs': {'__name': 'name', '__weight': 'weight'}, 'methods': {'cost': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Parcel("Анна", 3)', 'about': {'__name': 'кому посылка', '__weight': 'вес в килограммах; при создании передают имя и вес: Parcel("Анна", 3)', 'cost': 'возвращает цену: 2 евро за каждый килограмм', '__str__': 'печатает строку вида Анна, 3 кг'}, 'used': ['cost']}, 'ExpressParcel': {'init': ['name', 'weight', 'hours'], 'attrs': {'__hours': 'hours'}, 'methods': {'cost': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'ExpressParcel("Борис", 2, 24)', 'about': {'__hours': 'за сколько часов доставят; при создании передают имя, вес и часы: ExpressParcel("Борис", 2, 24)', 'cost': 'возвращает цену обычной посылки и ещё 10 евро', '__str__': 'печатает строку вида Борис, 2 кг, срочно за 24 ч'}, 'used': ['cost'], 'parent': 'Parcel', 'up': ['name', 'weight']}}, 'objects': [{'do': 'parcel = Parcel("Лев", 4)', 'cls': 'Parcel'}, {'ask': 'parcel.cost()', 'why': 'Каждый килограмм стоит 2 евро: 4 * 2.', 'cls': 'Parcel', 'want': '8'}, {'shows': 'print(parcel)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Parcel', 'want': 'Лев, 4 кг'}, {'do': 'express = ExpressParcel("Мия", 4, 5)', 'cls': 'ExpressParcel'}, {'ask': 'express.cost()', 'why': 'Обычная посылка в 4 кг стоит 8 евро, срочная - на 10 евро дороже.', 'cls': 'ExpressParcel', 'want': '18'}, {'shows': 'print(express)', 'why': 'Строка обычной посылки и ещё срок. Сверь её с листом буква в букву.', 'cls': 'ExpressParcel', 'want': 'Мия, 4 кг, срочно за 5 ч'}], 'whole_input': True, 'input': {'word': True}}]},
+    'lab19': {'tasks': [{'part': 1, 'n': 1, 'title': 'Плейлист', 'funcs': [], 'runs': [{'in': [], 'out': 'Песен: 3\nImagine, 183 с\nYesterday, 125 с\nHappy, 233 с\nВсего секунд: 541', 'uses': {'add': 0, 'total': 4}}], 'named': [], 'cell': 'На занятии. Задача 1 «Плейлист»', 'classes': {'Song': {'init': ['title', 'seconds'], 'attrs': {'__title': 'title', '__seconds': 'seconds'}, 'methods': {'get_seconds': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Song("Imagine", 183)', 'about': {'__title': 'название', '__seconds': 'длина в секундах; оба значения передают при создании: Song("Imagine", 183)', 'get_seconds': 'возвращает длину', '__str__': 'печатает строку вида Imagine, 183 с'}, 'used': []}, 'Playlist': {'init': [], 'attrs': {'__songs': '[]'}, 'methods': {'add': {'params': ['song'], 'returns': False, 'bool': False, 'changes': []}, 'total': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Playlist()', 'about': {'__songs': 'песни; в новом плейлисте их нет: Playlist()', 'add': 'добавляет песню в конец', 'total': 'возвращает длину всех песен вместе, в секундах', '__str__': 'печатает, сколько песен, а под этим — каждую песню с новой строки'}, 'used': ['add', 'total']}}, 'objects': [{'do': 'song = Song("Лето", 60)', 'cls': 'Song'}, {'ask': 'song.get_seconds()', 'why': 'Геттер возвращает длину, которую передали при создании.', 'cls': 'Song', 'want': '60'}, {'shows': 'print(song)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Song', 'want': 'Лето, 60 с'}, {'do': 'mix = Playlist()', 'cls': 'Playlist'}, {'ask': 'mix.total()', 'why': 'В новом плейлисте песен нет, их общая длина 0.', 'cls': 'Playlist', 'want': '0'}, {'shows': 'print(mix)', 'why': 'Плейлист пустой: песен 0, и под числом ничего нет.', 'cls': 'Playlist', 'want': 'Песен: 0'}, {'do': 'mix.add(Song("Лето", 60))', 'move': 1, 'cls': 'Playlist'}, {'ask': 'mix.total()', 'why': 'Добавили одну песню на 60 секунд.', 'cls': 'Playlist', 'want': '60'}, {'do': 'mix.add(Song("Снег", 45))', 'move': 1, 'cls': 'Playlist'}, {'ask': 'mix.total()', 'why': 'Песен две: 60 и ещё 45 секунд. Складывают длину всех песен.', 'cls': 'Playlist', 'want': '105'}, {'shows': 'print(mix)', 'why': 'Сначала число песен, под ним каждая песня с новой строки. Сверь текст с листом буква в букву.', 'cls': 'Playlist', 'want': 'Песен: 2\nЛето, 60 с\nСнег, 45 с'}, {'do': 'other = Playlist()', 'cls': 'Playlist'}, {'ask': 'other.total()', 'why': 'Это другой плейлист, он только что создан. Чужих песен в нём быть не должно.', 'cls': 'Playlist', 'want': '0'}], 'program': True}, {'part': 1, 'n': 2, 'title': 'Мастермайнд', 'funcs': ['score'], 'runs': [{'in': ['красный желтый красный зеленый', 'зеленый зеленый оранжевый красный', 'зеленый красный синий зеленый'], 'out': 'Твои 4 цвета через пробел: красный желтый красный зеленый\nЧёрных: 1 белых: 1\nТвои 4 цвета через пробел: зеленый зеленый оранжевый красный\nЧёрных: 1 белых: 2\nТвои 4 цвета через пробел: зеленый красный синий зеленый\nЧёрных: 4 белых: 0\nУгадано! Попыток: 3', 'seed': 1500, 'random': ["colors = ['красный', 'желтый', 'зеленый', 'синий', 'розовый', 'оранжевый']", 'secret = []', 'for i in range(4):\n    secret.append(random.choice(colors))']}], 'named': ['score'], 'cell': 'На занятии. Задача 2 «Мастермайнд»', 'classes': {'Game': {'init': ['secret'], 'attrs': {'__secret': 'secret', '__attempts': '0'}, 'methods': {'get_attempts': {'params': [], 'returns': True, 'bool': False, 'changes': []}, 'guess': {'params': ['colors'], 'returns': True, 'bool': False, 'changes': ['__attempts']}}, 'str': False, 'sample': 'Game(secret)', 'about': {'__secret': 'загаданные цвета, список из четырёх слов; его передают при создании: Game(["синий", "синий", "красный", "желтый"])', '__attempts': 'сколько было попыток, у новой игры 0', 'get_attempts': 'возвращает число попыток', 'guess': 'одна попытка: принимает список из четырёх цветов и возвращает чёрные и белые, как score'}, 'used': ['get_attempts', 'guess']}}, 'objects': [{'do': 'game = Game(["синий", "синий", "красный", "желтый"])', 'cls': 'Game'}, {'ask': 'game.get_attempts()', 'why': 'Игра только что создана, попыток ещё не было.', 'cls': 'Game', 'want': '0'}, {'ask': 'game.guess(["синий", "красный", "зеленый", "желтый"])', 'move': 1, 'why': 'Первый синий и желтый стоят на своих местах - это 2 чёрных. Красный есть, но не на месте - 1 белый. Считает это score.', 'cls': 'Game', 'want': '(2, 1)'}, {'ask': 'game.get_attempts()', 'why': 'Была одна попытка. Её считает метод guess.', 'cls': 'Game', 'want': '1'}, {'ask': 'game.guess(["синий", "синий", "красный", "желтый"])', 'move': 1, 'why': 'Все четыре цвета на своих местах: 4 чёрных, 0 белых.', 'cls': 'Game', 'want': '(4, 0)'}, {'ask': 'game.get_attempts()', 'why': 'Попыток уже две: каждый вызов guess прибавляет одну.', 'cls': 'Game', 'want': '2'}], 'program': True, 'own_tests': {'cls': 'Game', 'test': 'test_game', 'object': 'game = Game(["красный", "желтый", "красный", "зеленый"])', 'docs': ['guess'], 'first': 'check_equal(game.guess(["синий", "синий", "синий", "синий"]), (0, 0), "ничего не угадано")', 'right': 'class Game:\n\n    def __init__(self, secret):\n        self.__secret = secret\n        self.__attempts = 0\n\n    def get_attempts(self):\n        return self.__attempts\n\n    def guess(self, colors):\n        self.__attempts = self.__attempts + 1\n        return score(self.__secret, colors)\n', 'wrong': [{'code': 'class Game:\n\n    def __init__(self, secret):\n        self.__secret = secret\n        self.__attempts = 0\n\n    def get_attempts(self):\n        return self.__attempts\n\n    def guess(self, colors):\n        self.__attempts = self.__attempts + 1\n        score(self.__secret, colors)\n', 'title': 'ответ guess никто не проверяет', 'say': 'guess возвращает два числа: чёрные и белые. Сравни их с парой в круглых скобках:', 'sample': 'check_equal(game.guess({all}), (4, 0), "всё угадано")'}, {'code': 'class Game:\n\n    def __init__(self, secret):\n        self.__secret = secret\n        self.__attempts = 0\n\n    def get_attempts(self):\n        return self.__attempts\n\n    def guess(self, colors):\n        return score(self.__secret, colors)\n', 'title': 'число попыток никто не проверяет', 'say': 'guess не только отвечает, но и считает попытку. В конце теста спроси, сколько их было:', 'sample': 'check_equal(game.get_attempts(), {n}, "сколько было попыток")'}, {'code': 'class Game:\n\n    def __init__(self, secret):\n        self.__secret = secret\n        self.__attempts = 0\n\n    def get_attempts(self):\n        return self.__attempts\n\n    def guess(self, colors):\n        self.__attempts = self.__attempts + 1\n        return 0, 0\n', 'title': 'в тестах нет случая, когда цвета угаданы', 'say': 'Сейчас все попытки в тесте мимо. Добавь такую, где цвета верны:', 'sample': 'check_equal(game.guess({all}), (4, 0), "всё угадано")'}, {'code': 'class Game:\n\n    def __init__(self, secret):\n        self.__secret = secret\n        self.__attempts = 0\n\n    def get_attempts(self):\n        return self.__attempts\n\n    def guess(self, colors):\n        self.__attempts = self.__attempts + 1\n        return 4, 0\n', 'title': 'в тестах нет случая, когда цвета не угаданы', 'say': 'Сейчас в тесте угадано всё. Добавь попытку мимо:', 'sample': 'check_equal(game.guess({none}), (0, 0), "ничего не угадано")'}, {'code': 'class Game:\n\n    def __init__(self, secret):\n        self.__secret = secret\n        self.__attempts = 0\n\n    def get_attempts(self):\n        return self.__attempts\n\n    def guess(self, colors):\n        self.__attempts = self.__attempts + 1\n        black, white = score(self.__secret, colors)\n        return white, black\n', 'title': 'тесты не заметят, если чёрные и белые перепутать', 'say': 'Нужна попытка, где чёрных и белых не поровну:', 'sample': 'check_equal(game.guess({all}), (4, 0), "всё угадано")'}]}, 'ready': ['score', 'check_equal'], 'ready_calls': {'score': {'code': 'def score(secret, guess):\n    black = 0\n    for i in range(4):\n        if secret[i] == guess[i]:\n            black = black + 1\n    rest = secret.copy()\n    same = 0\n    for color in guess:\n        if color in rest:\n            rest.remove(color)\n            same = same + 1\n    return (black, same - black)', 'calls': ["score(['a', 'b', 'c', 'd'], ['a', 'b', 'c', 'd'])", "score(['a', 'b', 'c', 'd'], ['d', 'c', 'b', 'a'])", "score(['a', 'b', 'c', 'd'], ['a', 'b', 'a', 'b'])", "score(['a', 'b', 'c', 'd'], ['b', 'b', 'a', 'x'])", "score(['a', 'b', 'c', 'd'], ['x', 'x', 'x', 'x'])", "score(['a', 'a', 'b', 'b'], ['a', 'b', 'c', 'd'])", "score(['a', 'a', 'b', 'b'], ['d', 'c', 'b', 'a'])", "score(['a', 'a', 'b', 'b'], ['a', 'b', 'a', 'b'])", "score(['a', 'a', 'b', 'b'], ['b', 'b', 'a', 'x'])", "score(['a', 'a', 'b', 'b'], ['x', 'x', 'x', 'x'])", "score(['a', 'a', 'a', 'a'], ['a', 'b', 'c', 'd'])", "score(['a', 'a', 'a', 'a'], ['d', 'c', 'b', 'a'])", "score(['a', 'a', 'a', 'a'], ['a', 'b', 'a', 'b'])", "score(['a', 'a', 'a', 'a'], ['b', 'b', 'a', 'x'])", "score(['a', 'a', 'a', 'a'], ['x', 'x', 'x', 'x'])"]}}, 'input': {'part': True, 'more': False}, 'bugs': 0}, {'part': 1, 'n': 3, 'title': 'Плейлист на завтра', 'funcs': ['load_playlist', 'save_playlist'], 'runs': [{'in': ['Imagine', '183'], 'out': 'Файла songs.pkl нет, плейлист пустой\nПесен: 0\nНазвание: Imagine\nСекунд: 183\nДобавлено, всего секунд: 183', 'asks': [2, 3], 'uses': {'add': 4, 'total': 4}, 'name': 'запуск 1'}, {'in': ['Happy', '233'], 'out': 'Песен: 1\nImagine, 183 с\nНазвание: Happy\nСекунд: 233\nДобавлено, всего секунд: 416', 'asks': [2, 3], 'uses': {'add': 4, 'total': 4}, 'name': 'запуск 2', 'again': True}], 'named': ['load_playlist', 'save_playlist'], 'cell': 'На занятии. Задача 3 «Плейлист на завтра»', 'classes': {'Song': {'init': ['title', 'seconds'], 'attrs': {'__title': 'title', '__seconds': 'seconds'}, 'methods': {'get_seconds': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Song(title, seconds)', 'about': {'__title': 'название', '__seconds': 'длина в секундах; оба значения передают при создании: Song("Imagine", 183)', 'get_seconds': 'возвращает длину', '__str__': 'печатает строку вида Imagine, 183 с'}, 'used': []}, 'Playlist': {'init': [], 'attrs': {'__songs': '[]'}, 'methods': {'add': {'params': ['song'], 'returns': False, 'bool': False, 'changes': []}, 'total': {'params': [], 'returns': True, 'bool': False, 'changes': []}}, 'str': True, 'sample': 'Playlist()', 'about': {'__songs': 'песни; в новом плейлисте их нет: Playlist()', 'add': 'добавляет песню в конец', 'total': 'возвращает длину всех песен вместе, в секундах', '__str__': 'печатает, сколько песен, а под этим — каждую песню с новой строки'}, 'used': ['add', 'total']}}, 'objects': [{'do': 'song = Song("Лето", 60)', 'cls': 'Song'}, {'ask': 'song.get_seconds()', 'why': 'Геттер возвращает длину, которую передали при создании.', 'cls': 'Song', 'want': '60'}, {'shows': 'print(song)', 'why': 'Строку для print возвращает __str__. Сверь её с листом буква в букву.', 'cls': 'Song', 'want': 'Лето, 60 с'}, {'do': 'mix = Playlist()', 'cls': 'Playlist'}, {'ask': 'mix.total()', 'why': 'В новом плейлисте песен нет, их общая длина 0.', 'cls': 'Playlist', 'want': '0'}, {'shows': 'print(mix)', 'why': 'Плейлист пустой: песен 0, и под числом ничего нет.', 'cls': 'Playlist', 'want': 'Песен: 0'}, {'do': 'mix.add(Song("Лето", 60))', 'move': 1, 'cls': 'Playlist'}, {'ask': 'mix.total()', 'why': 'Добавили одну песню на 60 секунд.', 'cls': 'Playlist', 'want': '60'}, {'do': 'mix.add(Song("Снег", 45))', 'move': 1, 'cls': 'Playlist'}, {'ask': 'mix.total()', 'why': 'Песен две: 60 и ещё 45 секунд. Складывают длину всех песен.', 'cls': 'Playlist', 'want': '105'}, {'shows': 'print(mix)', 'why': 'Сначала число песен, под ним каждая песня с новой строки. Сверь текст с листом буква в букву.', 'cls': 'Playlist', 'want': 'Песен: 2\nЛето, 60 с\nСнег, 45 с'}, {'do': 'other = Playlist()', 'cls': 'Playlist'}, {'ask': 'other.total()', 'why': 'Это другой плейлист, он только что создан. Чужих песен в нём быть не должно.', 'cls': 'Playlist', 'want': '0'}], 'copied': True, 'extra': [{'what': 'файл songs.pkl испорчен', 'why': 'По листу: если прочитать файл нельзя, программа сообщает об этом и начинает с пустого плейлиста.', 'runs': [{'in': ['Yesterday', '125'], 'need': ['Файл songs.pkl не читается, плейлист пустой', 'Песен: 0', 'Добавлено, всего секунд: 125']}], 'files': {'songs.pkl': 'здесь был другой текст'}}], 'data': 'songs.pkl', 'input': {'word': True}}, {'part': 2, 'n': 1, 'title': 'Камера хранения', 'funcs': ['load_storage', 'save_storage', 'read_int'], 'runs': [{'in': ['2', 'Anna', 'пять', '5', '2', 'Boris', '12', '1', '0'], 'out': '1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 2\nЧья вещь: Anna\nВес, кг: пять\nНужно целое число\nВес, кг: 5\nЖетон номер 1\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 2\nЧья вещь: Boris\nВес, кг: 12\nЖетон номер 2\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 1\nЗанято мест: 2 из 3\n1. Anna, 5 кг\n2. Boris, 12 кг\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 0', 'name': 'запуск 1'}, {'in': ['3', '1', '3', '1', '2', 'Vera', '3', '1', '0'], 'out': '1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 3\nНомер жетона: 1\nЗабрали: Anna, 5 кг\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 3\nНомер жетона: 1\nТакого жетона нет\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 2\nЧья вещь: Vera\nВес, кг: 3\nЖетон номер 3\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 1\nЗанято мест: 2 из 3\n2. Boris, 12 кг\n3. Vera, 3 кг\n1 - что хранится | 2 - сдать | 3 - забрать | 0 - выход\nВыбор: 0', 'name': 'запуск 2', 'again': True}], 'named': [], 'cell': 'Дома. Задача 1 «Камера хранения»', 'named_classes': {'Bag': 'вещь', 'Storage': 'камера хранения'}, 'acts': {'Storage': 'Камеру просят о трёх вещах: показать, что в ней хранится, принять вещь и отдать вещь по номеру жетона.'}, 'shut': True, 'pure': True, 'extra': [{'what': 'сдают четвёртую вещь, а мест три', 'why': 'По листу: если мест не осталось, программа сообщает «Мест нет».', 'runs': [{'in': ['2', 'Anna', '5', '2', 'Boris', '12', '2', 'Vera', '3', '2', 'Lev', '7', '0'], 'need': ['Жетон номер 3', 'Мест нет'], 'never': ['Жетон номер 4']}]}, {'what': 'забрали последнюю вещь и сдали новую', 'why': 'По листу номера жетонов не повторяются, даже если вещь уже забрали. Номер 2 уже был.', 'runs': [{'in': ['2', 'Anna', '5', '2', 'Boris', '12', '3', '2', '2', 'Vera', '3', '0'], 'need': ['Забрали: Boris, 12 кг', 'Жетон номер 3']}]}, {'what': 'вещь забрали и программу перезапустили', 'why': 'Когда вещь забрали, данные изменились, и их тоже нужно сохранить.', 'runs': [{'in': ['2', 'Anna', '5', '2', 'Boris', '12', '3', '2', '0'], 'need': ['Забрали: Boris, 12 кг']}, {'in': ['1', '0'], 'need': ['Занято мест: 1 из 3', '1. Anna, 5 кг'], 'never': ['2. Boris, 12 кг']}]}, {'what': 'вместо номера жетона ввели слово', 'why': 'По листу программа не падает, если вместо числа ввели слово.', 'runs': [{'in': ['3', 'два', '2', '0'], 'need': []}]}, {'what': 'файл bags.pkl испорчен', 'why': 'По листу: про испорченный файл программа сообщает «Файл испорчен, камера пустая» и работает дальше.', 'runs': [{'in': ['1', '0'], 'need': ['Файл испорчен, камера пустая', 'Занято мест: 0 из 3']}], 'files': {'bags.pkl': 'испорчено'}}], 'data': 'bags.pkl', 'input': {'word': False}}]},
+    'rno2': {'tasks': [{'part': 1, 'n': 2, 'title': 'Новый прайс', 'funcs': ['discounted'], 'runs': [{'in': [], 'out': 'Новые цены: [75.0, 30.0, 1]\nСтарые цены: [100, 40, 1.2]'}], 'named': ['discounted'], 'cell': 'Задача 2 «Новый прайс»'}, {'part': 1, 'n': 3, 'title': 'Зачисление из PL3', 'funcs': ['next_number', 'enroll'], 'runs': [{'in': [], 'out': "1001\n1002\nNone\n{1001: {'name': 'Анна Вебер', 'gender': 'female'}, 1002: {'name': 'Борис Клейн', 'gender': 'male'}}"}], 'named': ['next_number', 'enroll'], 'cell': 'Задача 3 «Зачисление из PL3»'}, {'part': 1, 'n': 4, 'title': 'Возраст по имени', 'funcs': ['guess_age'], 'runs': [{'in': [], 'out': 'anna: 50\nqzxwvk: возраст неизвестен'}], 'named': ['guess_age'], 'cell': 'Задача 4 «Возраст по имени»'}, {'part': 2, 'n': 5, 'title': 'Удали лишнее', 'funcs': ['read_int', 'free_copies', 'menu_give'], 'runs': [{'in': ['1', '7', '1', '7', '1', '7', '2', '0'], 'out': '1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВыдано, осталось: 1\n1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВыдано, осталось: 0\n1 - выдать | 0 - выход\nВыбор: 1\nНомер книги: 7\nВсе экземпляры выданы\n1 - выдать | 0 - выход\nВыбор: 2\nНет такого пункта\n1 - выдать | 0 - выход\nВыбор: 0\nДо свидания'}], 'named': ['read_int', 'free_copies', 'menu_give'], 'cell': 'Задача 5 «Удали лишнее»', 'input': {'word': False}}, {'part': 2, 'n': 6, 'title': 'Оценка от 1.0 до 5.0', 'funcs': ['add_grade'], 'runs': [{'in': [], 'out': "False\nTrue\nTrue\nFalse\n{'Физика': 1.0, 'Химия': 5.0}"}], 'named': ['add_grade'], 'cell': 'Задача 6 «Оценка от 1.0 до 5.0»'}, {'part': 2, 'n': 7, 'title': 'Город по индексу', 'funcs': ['city'], 'runs': [{'in': [], 'out': '10115: Berlin\n04109: Leipzig'}], 'named': ['city'], 'cell': 'Задача 7 «Город по индексу»'}, {'part': 2, 'n': 8, 'title': 'Курс без падений', 'funcs': ['convert'], 'runs': [{'in': [], 'out': '20 EUR = 21.014 USD\nXYZ: курс не получен'}, {'in': [], 'out': 'USD: курс не получен\nXYZ: курс не получен', 'offline': True}], 'named': ['convert'], 'cell': 'Задача 8 «Курс без падений»'}, {'part': 3, 'n': 9, 'title': 'Студент по номеру', 'funcs': ['full_name'], 'runs': [{'in': [], 'out': 'Борис Клейн\nNone'}], 'named': ['full_name'], 'cell': 'Задача 9 «Студент по номеру»'}, {'part': 3, 'n': 10, 'title': 'Добавить баллы', 'funcs': ['add_points'], 'runs': [{'in': [], 'out': 'True\nFalse\n53'}], 'named': ['add_points'], 'cell': 'Задача 10 «Добавить баллы»'}, {'part': 3, 'n': 11, 'title': 'Зачислить', 'funcs': ['add_student'], 'runs': [{'in': [], 'out': "1005\n{'first': 'Дана', 'last': 'Фогель', 'points': 0}\nВера\n1001\n{1001: {'first': 'Егор', 'last': 'Ланг', 'points': 0}}"}], 'named': ['add_student'], 'cell': 'Задача 11 «Зачислить»'}, {'part': 3, 'n': 12, 'title': 'Кому не хватает', 'funcs': ['below_limit'], 'runs': [{'in': [], 'out': '[1002, 1004]\n[1004]\n[]'}], 'named': ['below_limit'], 'cell': 'Задача 12 «Кому не хватает»'}, {'part': 3, 'n': 13, 'title': 'Номера из ответа сайта', 'funcs': ['keys_to_int'], 'runs': [{'in': [], 'out': "Борис\n[1001, 1002]\n['1001', '1002']"}], 'named': ['keys_to_int'], 'cell': 'Задача 13 «Номера из ответа сайта»'}], 'oral': ['def add(x):\n    x + 10\n\nprint(add(5))', 'def first(numbers):\n    for n in numbers:\n        return n\n\nprint(first([3, 4, 5]))', 'def double(x):\n    print(x * 2)\n\ny = double(4)\nprint(y)', 'def show():\n    print(genders)\n\ndef main():\n    genders = {"male", "female"}\n    show()\n\nmain()', 'def menu(choice):\n    if choice == "1":\n        print("Выдано")\n    elif choice == "2":\n        search()\n\nmenu("1")\nmenu("2")', 'grade = 6.0\nprint(grade > 5.0 and grade < 1.0)']},
+    'rno3': {'tasks': [{'part': 0, 'n': 1, 'title': 'Цена доставки', 'funcs': ['delivery_price'], 'runs': [], 'named': ['delivery_price'], 'cell': 'Задача 1 «Цена доставки»', 'given': {'delivery_price': 'def delivery_price(total: float) -> float:\n    """\n    Считает цену доставки по сумме заказа.\n\n    Сигнатура: delivery_price: float -> float\n    Параметр total: сумма заказа в евро\n    Результат: 5, если заказ маленький;\n        0, если сумма заказа больше 30\n    Предусловие: total >= 10\n    Побочные эффекты: нет\n    """\n    if total < 10:\n        return None\n    if total < 20:\n        return 5\n    if total < 30:\n        return 2.5\n    return 0'}, 'explore': {'codes': [], 'what': 'вызов и ответ - по одному на каждый return и на границах', 'returns': True, 'sample': 'delivery_price(50) -> 0'}}, {'part': 0, 'n': 2, 'title': 'Две оценки', 'funcs': ['is_grade', 'average_grade'], 'runs': [{'in': [], 'out': '2.5\nNone\nNone\nNone'}], 'named': ['is_grade', 'average_grade'], 'cell': 'Задача 2 «Две оценки»', 'calls': [{'call': 'average_grade(2.0, 3.0)', 'want': '2.5'}, {'call': 'average_grade(6.0, 3.0)', 'want': 'None'}, {'call': 'average_grade(2.0, 0)', 'want': 'None'}, {'call': 'average_grade("2.0", 3.0)', 'want': 'None'}, {'call': 'average_grade(1.0, 5.0)', 'want': '3.0', 'spec': True}], 'given': {'is_grade': 'def is_grade(value) -> bool:\n    """\n    Проверяет, что value - оценка: число от 1.0 до 5.0.\n\n    Сигнатура: is_grade: любой тип -> bool\n    Параметр value: любое значение\n    Результат: True, если value - число от 1.0 до 5.0; иначе False\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    if type(value) is not int and type(value) is not float:\n        return False\n    return 1.0 <= value <= 5.0'}}, {'part': 0, 'n': 3, 'title': 'Список покупок', 'funcs': ['parse_item', 'add_item'], 'runs': [{'in': ['молоко; 2', 'масло; 1', 'молоко; 5', ''], 'out': 'Товар: молоко; 2\nТовар: масло; 1\nТовар: молоко; 5\nТакой товар уже есть\nТовар: \nТоваров: 2\nмолоко: 2\nмасло: 1'}], 'named': ['parse_item', 'add_item'], 'cell': 'Задача 3 «Список покупок»', 'calls': [{'call': 'parse_item("хлеб; 3")', 'want': "('хлеб', 3)", 'spec': True}, {'do': 'cart = []'}, {'call': 'add_item(cart, ("хлеб", 3))', 'want': 'True', 'spec': True}, {'call': 'add_item(cart, ("хлеб", 1))', 'want': 'False', 'spec': True}, {'call': 'len(cart)', 'want': '1', 'spec': True}], 'given': {'parse_item': 'def parse_item(line: str) -> tuple:\n    """\n    Разбирает строку из списка покупок.\n\n    Сигнатура: parse_item: str -> str int\n    Параметр line: строка вида "молоко; 2"\n    Результат: кортеж (название, количество)\n    Предусловие: в строке название и целое число через ;\n    Побочные эффекты: нет\n    """\n    parts = line.split(";")\n    return parts[0].strip(), int(parts[1])', 'add_item': 'def add_item(cart: list, item: tuple) -> bool:\n    """\n    Добавляет товар в список покупок, если его там ещё нет.\n\n    Сигнатура: add_item: list tuple -> bool\n    Параметр cart: список покупок\n    Параметр item: товар, кортеж (название, количество)\n    Результат: True, если товар добавлен; False, если товар с таким\n        названием в списке уже есть\n    Предусловие: в cart лежат только кортежи (название, количество)\n    Побочные эффекты: добавленный товар стоит в конце списка cart\n    """\n    for one in cart:\n        if one[0] == item[0]:\n            return False\n    cart.append(item)\n    return True'}, 'input': {'part': True, 'more': False, 'word': True}}, {'part': 0, 'n': 4, 'title': 'Размер посылки', 'funcs': ['parcel_size'], 'runs': [], 'named': ['parcel_size'], 'cell': 'Задача 4 «Размер посылки»', 'calls': [{'call': 'parcel_size(3)', 'want': "'S'", 'spec': True}, {'call': 'parcel_size(10)', 'want': "'M'", 'spec': True}, {'call': 'parcel_size(0)', 'want': 'None', 'spec': True}, {'call': 'parcel_size(21)', 'want': 'None', 'spec': True}, {'call': 'parcel_size(5)', 'want': "'S'", 'spec': True}, {'call': 'parcel_size(6)', 'want': "'M'", 'spec': True}, {'call': 'parcel_size(1)', 'want': "'S'", 'spec': True}, {'call': 'parcel_size(20)', 'want': "'M'", 'spec': True}], 'keep_spec': True, 'code_first': True, 'bugs': 0, 'tested': ['parcel_size'], 'testnames': ['test_parcel_size'], 'negative': ['parcel_size'], 'note': True, 'start': {'parcel_size': 'def parcel_size(weight: int) -> str:\n    """\n    Определяет размер посылки по весу.\n\n    Сигнатура: parcel_size: int -> str\n    Параметр weight: вес посылки в килограммах\n    Результат: "S", если weight от 1 до 5, границы входят;\n        "M", если weight от 6 до 20, границы входят;\n        None, если weight меньше 1 или больше 20\n    Предусловие: weight - целое число\n    Побочные эффекты: нет\n    """\n    if weight < 1 or weight > 20:\n        print("Такую посылку не принимаем")\n    if weight < 5:\n        return "S"\n    return "M"'}}, {'part': 0, 'n': 5, 'title': 'Допуск к экзамену', 'funcs': ['is_admitted'], 'runs': [], 'named': ['is_admitted'], 'cell': 'Задача 5 «Допуск к экзамену»', 'calls': [{'do': "students = {1001: {'name': 'Анна Вебер', 'points': 45}, 1002: {'name': 'Борис Клейн', 'points': 60}, 1004: {'name': 'Вера Шульц', 'points': 44}}"}, {'call': 'is_admitted(students, 1002, 45)', 'want': 'True'}, {'call': 'is_admitted(students, 1004, 45)', 'want': 'False'}, {'call': 'is_admitted(students, 1003, 45) is None', 'want': 'True'}, {'call': 'is_admitted(students, 1001, 45)', 'want': 'True', 'spec': True}], 'code_first': True, 'bugs': 0, 'tested': ['is_admitted'], 'testnames': ['test_is_admitted'], 'negative': ['is_admitted'], 'local': True}]},
+    'sr2_2': {'tasks': [{'part': 1, 'n': 1, 'title': 'Тревога по пульсу', 'funcs': ['alarm'], 'runs': [{'in': [], 'out': 'True False False True False'}], 'named': ['alarm'], 'cell': 'Задача 1 «Тревога по пульсу»'}, {'part': 1, 'n': 2, 'title': 'Сдал экзамен', 'funcs': ['passed'], 'runs': [{'in': [], 'out': 'Сдали: [1.3, 2.0, 4.0]\nВсе оценки: [1.3, 4.7, 2.0, 5.0, 4.0]'}], 'named': ['passed'], 'cell': 'Задача 2 «Сдал экзамен»'}, {'part': 1, 'n': 3, 'title': 'Счёт в кафе', 'funcs': ['total'], 'runs': [{'in': [], 'out': 'Итого: 25.5'}], 'named': ['total'], 'cell': 'Задача 3 «Счёт в кафе»'}, {'part': 1, 'n': 4, 'title': 'Курсы на день', 'funcs': ['show_day'], 'runs': [{'in': [], 'out': '101 Йога: свободно 7\n102 Бокс: свободно 0\nКурсов: 2\nВ этот день курсов нет'}], 'named': ['show_day'], 'cell': 'Задача 4 «Курсы на день»'}]},
+    'sr2_3': {'tasks': [{'part': 1, 'n': 1, 'title': 'Давление в шинах', 'funcs': ['need_pump'], 'runs': [{'in': [], 'out': 'True False False True False'}], 'named': ['need_pump'], 'cell': 'Задача 1 «Давление в шинах»'}, {'part': 1, 'n': 2, 'title': 'Дорогие покупки', 'funcs': ['expensive'], 'runs': [{'in': [], 'out': 'Дорогие: [12.5, 40.0, 15.0]\nВсе цены: [12.5, 3.0, 10.0, 40.0, 7.5, 15.0]'}], 'named': ['expensive'], 'cell': 'Задача 2 «Дорогие покупки»'}, {'part': 1, 'n': 3, 'title': 'Свободные комнаты', 'funcs': ['free_rooms'], 'runs': [{'in': [], 'out': '102: свободно 2\n103: свободно 1\nКомнат: 2\nСвободных комнат нет'}], 'named': ['free_rooms'], 'cell': 'Задача 3 «Свободные комнаты»'}], 'starter': '# Самостоятельная СР2-3. Таймер - 20 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. На 15-й минуте - стоп: F5 в check.py и просто Enter (все задачи),\n#    исправь главное и вставь строку «Итог» в самый конец этого файла.\n#    На 20-й минуте отправь sr2_3.py и check_журнал.txt.\n\n# %% Задача 1 «Давление в шинах»\n# need_pump: float -> bool\ndef need_pump(pressure):\n    pass\n\n\nprint(need_pump(1.9), need_pump(2.0), need_pump(2.5),\n      need_pump(2.6), need_pump(2.2))\n\n# %% Задача 2 «Дорогие покупки»\n# expensive: list float -> list\ndef expensive(prices, limit):\n    pass\n\n\nprices = [12.5, 3.0, 10.0, 40.0, 7.5, 15.0]\nbig = expensive(prices, 10)\nprint("Дорогие:", big)\nprint("Все цены:", prices)\n\n# %% Задача 3 «Свободные комнаты»\n# free_rooms: dict -> None\ndef free_rooms(rooms):\n    for number in rooms:\n        room = rooms[number]       # запись этой комнаты: всё о ней бери из room\n        pass\n\n\nrooms = {\n    101: {"places": 2, "taken": 2},\n    102: {"places": 3, "taken": 1},\n    103: {"places": 1, "taken": 0},\n}\nfull = {201: {"places": 2, "taken": 2}}\nfree_rooms(rooms)\nfree_rooms(full)\n'},
+    'sr2_4': {'tasks': [{'part': 1, 'n': 1, 'title': 'Холодильник', 'funcs': ['need_repair'], 'runs': [{'in': [], 'out': 'False True False False True'}], 'named': ['need_repair'], 'cell': 'Задача 1 «Холодильник»'}, {'part': 1, 'n': 2, 'title': 'Короткие треки', 'funcs': ['short_tracks'], 'runs': [{'in': [], 'out': 'Короткие: [3.5, 2.75, 1.5]\nВсе треки: [3.5, 4.0, 2.75, 6.25, 4.0, 1.5]'}], 'named': ['short_tracks'], 'cell': 'Задача 2 «Короткие треки»'}, {'part': 1, 'n': 3, 'title': 'Не хватает до зачёта', 'funcs': ['need_points'], 'runs': [{'in': [], 'out': '1002 Анна: не хватает 5\n1003 Вера: не хватает 12\nСтудентов: 2\nВсе сдали'}], 'named': ['need_points'], 'cell': 'Задача 3 «Не хватает до зачёта»'}], 'starter': '# Самостоятельная СР2-4. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. Таймер зазвенел - финиш: F5 в check.py и сделай то, что под «ФИНИШ».\n#    Потом отправь sr2_4.py и check_журнал.txt.\n\n# %% Задача 1 «Холодильник»\n# need_repair: float -> bool\ndef need_repair(temp):\n    pass\n\n\nprint(need_repair(4.0), need_repair(1.5), need_repair(6.0),\n      need_repair(2.0), need_repair(7.0))\n\n# %% Задача 2 «Короткие треки»\n# short_tracks: list float -> list\ndef short_tracks(durations, limit):\n    pass\n\n\ndurations = [3.5, 4.0, 2.75, 6.25, 4.0, 1.5]\nshort = short_tracks(durations, 4.0)\nprint("Короткие:", short)\nprint("Все треки:", durations)\n\n# %% Задача 3 «Не хватает до зачёта»\n# need_points: dict -> None\ndef need_points(students):\n    pass\n\n\nstudents = {\n    1001: {"name": "Борис", "points": 72},\n    1002: {"name": "Анна", "points": 45},\n    1003: {"name": "Вера", "points": 38},\n}\nstrong = {\n    2001: {"name": "Дана", "points": 50},\n    2002: {"name": "Егор", "points": 91},\n}\nneed_points(students)\nneed_points(strong)\n'},
+    'sr2_5': {'tasks': [{'part': 1, 'n': 1, 'title': 'Счёт в кафе', 'funcs': ['order_sum', 'tip', 'bill'], 'runs': [{'in': [], 'out': '7.5\n11.0\n26.95\n0'}], 'named': ['order_sum', 'tip', 'bill'], 'cell': 'Задача 1 «Счёт в кафе»', 'rounds': {'tip': 2, 'bill': 2}}, {'part': 1, 'n': 2, 'title': 'Библиотека', 'funcs': ['give', 'free_report'], 'runs': [{'in': [], 'out': 'Нет такой книги\nВсе экземпляры выданы\nВыдано, осталось 0\n102 Война и мир: свободно 2\nВсего книг: 1\nСвободных книг нет'}], 'named': ['give', 'free_report'], 'cell': 'Задача 2 «Библиотека»'}], 'starter': '# Самостоятельная СР2-5. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - оставь pass и переходи к следующей.\n#    Файл всегда должен запускаться.\n# 4. Обе задачи ✓ или таймер зазвенел - финиш: F5 в check.py и просто\n#    Enter, сделай то, что он скажет. Потом отправь sr2_5.py и\n#    check_журнал.txt.\n\n# %% Задача 1 «Счёт в кафе»\n# order_sum: list -> float\ndef order_sum(prices):\n    pass\n\n\n# tip: float -> float\ndef tip(total):\n    pass\n\n\n# bill: list -> float\ndef bill(prices):\n    pass\n\n\nprint(bill([4.5, 3.0]))\nprint(bill([6.0, 4.0]))\nprint(bill([12.0, 8.5, 4.0]))\nprint(bill([]))\n\n# %% Задача 2 «Библиотека»\n# give: dict int -> str\ndef give(books, number):\n    pass\n\n\n# free_report: dict -> None\ndef free_report(books):\n    pass\n\n\nbooks = {\n    101: {"title": "Мастер и Маргарита", "copies": 2, "given": 2},\n    102: {"title": "Война и мир", "copies": 3, "given": 1},\n    104: {"title": "Идиот", "copies": 1, "given": 0},\n}\nprint(give(books, 103))\nprint(give(books, 101))\nprint(give(books, 104))\nfree_report(books)\nfree_report({7: {"title": "Тест", "copies": 1, "given": 1}})\n'},
+    'sr2_6': {'tasks': [{'part': 1, 'n': 1, 'title': 'Скидка в магазине', 'funcs': ['basket_sum', 'discount', 'to_pay'], 'runs': [{'in': [], 'out': '75.5\n95.0\n152.0\n0'}], 'named': ['basket_sum', 'discount', 'to_pay'], 'cell': 'Задача 1 «Скидка в магазине»', 'rounds': {'discount': 2, 'to_pay': 2}}, {'part': 1, 'n': 2, 'title': 'Кинотеатр', 'funcs': ['sell', 'free_shows'], 'runs': [{'in': [], 'out': 'Нет такого сеанса\nМест нет\nПродано, осталось 0\n12 Сталкер: свободно 3\nВсего сеансов: 1\nСвободных мест нет'}], 'named': ['sell', 'free_shows'], 'cell': 'Задача 2 «Кинотеатр»'}], 'starter': '# Самостоятельная СР2-6. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. После каждой правки - F5 в check.py и номер\n#    задачи: ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - замени тело этой функции на pass и\n#    переходи к следующей задаче. Файл всегда должен запускаться.\n# 4. Обе задачи ✓ или таймер зазвенел - финиш: F5 в check.py и просто\n#    Enter, сделай то, что он скажет. Потом отправь sr2_6.py и\n#    check_журнал.txt.\n\n# %% Задача 1 «Скидка в магазине»\n# basket_sum: list -> float\ndef basket_sum(prices):\n    pass\n\n\n# discount: float -> float\ndef discount(total):\n    pass\n\n\n# to_pay: list -> float\ndef to_pay(prices):\n    pass\n\n\nprint(to_pay([30.0, 45.5]))\nprint(to_pay([60.0, 40.0]))\nprint(to_pay([120.0, 30.0, 10.0]))\nprint(to_pay([]))\n\n# %% Задача 2 «Кинотеатр»\n# sell: dict int -> str\ndef sell(shows, number):\n    pass\n\n\n# free_shows: dict -> None\ndef free_shows(shows):\n    pass\n\n\nshows = {\n    11: {"title": "Солярис", "seats": 2, "sold": 2},\n    12: {"title": "Сталкер", "seats": 4, "sold": 1},\n    14: {"title": "Зеркало", "seats": 1, "sold": 0},\n}\nprint(sell(shows, 13))\nprint(sell(shows, 11))\nprint(sell(shows, 14))\nfree_shows(shows)\nfree_shows({5: {"title": "Тест", "seats": 1, "sold": 1}})\n'},
+    'sr2_7': {'tasks': [{'part': 1, 'n': 1, 'title': 'Зарплата за неделю', 'funcs': ['week_sum', 'tax', 'net_pay'], 'runs': [{'in': [], 'out': '270.0\n440.0\n528.44\n0'}], 'named': ['week_sum', 'tax', 'net_pay'], 'cell': 'Задача 1 «Зарплата за неделю»', 'rounds': {'tax': 2, 'net_pay': 2}}, {'part': 1, 'n': 2, 'title': 'Спортзал', 'funcs': ['book', 'free_trainings'], 'runs': [{'in': [], 'out': 'Нет такой тренировки\nМест нет\nЗаписано, осталось 0\n22 Бокс: свободно 2\nВсего тренировок: 1\nСвободных мест нет'}], 'named': ['book', 'free_trainings'], 'cell': 'Задача 2 «Спортзал»'}], 'starter': '# Самостоятельная СР2-7. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. После каждой правки - F5 в check.py и номер\n#    задачи: ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - переходи к следующей задаче. Если\n#    файл из-за неё не запускается, замени тело этой функции на pass.\n# 4. Обе задачи ✓ или таймер зазвенел - финиш: F5 в check.py и просто\n#    Enter, сделай то, что он скажет. Потом отправь sr2_7.py и\n#    check_журнал.txt.\n\n# %% Задача 1 «Зарплата за неделю»\n# week_sum: list -> float\ndef week_sum(pays):\n    pass\n\n\n# tax: float -> float\ndef tax(total):\n    pass\n\n\n# net_pay: list -> float\ndef net_pay(pays):\n    pass\n\n\nprint(net_pay([120.0, 150.0]))\nprint(net_pay([300.0, 200.0]))\nprint(net_pay([250.0, 250.0, 100.5]))\nprint(net_pay([]))\n\n# %% Задача 2 «Спортзал»\n# book: dict int -> str\ndef book(trainings, number):\n    pass\n\n\n# free_trainings: dict -> None\ndef free_trainings(trainings):\n    pass\n\n\ntrainings = {\n    21: {"title": "Йога", "places": 2, "booked": 2},\n    22: {"title": "Бокс", "places": 5, "booked": 3},\n    24: {"title": "Пилатес", "places": 1, "booked": 0},\n}\nprint(book(trainings, 23))\nprint(book(trainings, 21))\nprint(book(trainings, 24))\nfree_trainings(trainings)\nfree_trainings({7: {"title": "Тест", "places": 1, "booked": 1}})\n'},
+    'sr2_8': {'tasks': [{'part': 1, 'n': 1, 'title': 'Прокат велосипедов', 'funcs': ['cost', 'count_free', 'rent', 'show_free'], 'runs': [{'in': [], 'out': '20.0\n27.0\n25.92\n7\nНет такого велосипеда\nВсе выданы\nВыдан, к оплате 16.0\nВыдан, к оплате 12.69\n51 Городской: свободно 1\n54 Детский: свободно 4\nВсего свободно: 5\nСвободных нет'}], 'named': ['cost', 'count_free', 'rent', 'show_free'], 'cell': 'Задача 1 «Прокат велосипедов»', 'steps': [{'code': 'print(cost(10.0, 2))', 'func': 'cost', 'out': '20.0', 'before': {}, 'after': {}, 'row': 0}, {'code': 'print(cost(10.0, 3))', 'func': 'cost', 'out': '27.0', 'before': {}, 'after': {}, 'row': 1}, {'code': 'print(cost(4.8, 6))', 'func': 'cost', 'out': '25.92', 'before': {}, 'after': {}, 'row': 2}, {'code': 'print(count_free(bikes))', 'func': 'count_free', 'out': '7', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'row': 3}, {'code': 'print(rent(bikes, 53, 1))', 'func': 'rent', 'out': 'Нет такого велосипеда', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'row': 4}, {'code': 'print(rent(bikes, 52, 1))', 'func': 'rent', 'out': 'Все выданы', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'row': 5}, {'code': 'print(rent(bikes, 51, 2))', 'func': 'rent', 'out': 'Выдан, к оплате 16.0', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'row': 6}, {'code': 'print(rent(bikes, 54, 3))', 'func': 'rent', 'out': 'Выдан, к оплате 12.69', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 4}}"}, 'row': 7}, {'code': 'show_free(bikes)', 'func': 'show_free', 'out': '51 Городской: свободно 1\n54 Детский: свободно 4\nВсего свободно: 5', 'before': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 4}}"}, 'after': {'bikes': "{51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 4}}"}, 'row': 8}, {'code': "show_free({7: {'title': 'Тест', 'price': 5.0, 'free': 0}})", 'func': 'show_free', 'out': 'Свободных нет', 'before': {}, 'after': {}, 'row': 11}], 'answers': {'cost': [['(10.0, 2)', '20.0'], ['(10.0, 3)', '27.0'], ['(4.8, 6)', '25.92'], ['(8.0, 2)', '16.0'], ['(4.7, 3)', '12.69']], 'count_free': [["({51: {'title': 'Городской', 'price': 8.0, 'free': 2}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 5}},)", '7'], ["({51: {'title': 'Городской', 'price': 8.0, 'free': 1}, 52: {'title': 'Горный', 'price': 12.5, 'free': 0}, 54: {'title': 'Детский', 'price': 4.7, 'free': 4}},)", '5'], ["({7: {'title': 'Тест', 'price': 5.0, 'free': 0}},)", '0']]}, 'uses': {'rent': ['cost'], 'show_free': ['count_free']}, 'percents': [10], 'numbers': [2, 3, 10]}], 'starter': '# Самостоятельная СР2-8. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Пиши функции по порядку. Написал функцию - F5 в check.py: ✓ -\n#    дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты функция не выходит - переходи к следующей.\n# 4. Таймер зазвенел - финиш: F5 в check.py и сделай то, что он скажет.\n#    Потом отправь sr2_8.py и check_журнал.txt.\n\n# %% Задача 1 «Прокат велосипедов»\n# cost: float int -> float\ndef cost(price, days):\n    pass\n\n\n# count_free: dict -> int\ndef count_free(bikes):\n    pass\n\n\n# rent: dict int int -> str\ndef rent(bikes, number, days):\n    pass\n\n\n# show_free: dict -> None\ndef show_free(bikes):\n    pass\n\n\nbikes = {\n    51: {"title": "Городской", "price": 8.0, "free": 2},\n    52: {"title": "Горный", "price": 12.5, "free": 0},\n    54: {"title": "Детский", "price": 4.7, "free": 5},\n}\nprint(cost(10.0, 2))\nprint(cost(10.0, 3))\nprint(cost(4.8, 6))\nprint(count_free(bikes))\nprint(rent(bikes, 53, 1))\nprint(rent(bikes, 52, 1))\nprint(rent(bikes, 51, 2))\nprint(rent(bikes, 54, 3))\nshow_free(bikes)\nshow_free({7: {"title": "Тест", "price": 5.0, "free": 0}})\n'},
+    'sr2_9': {'tasks': [{'part': 1, 'n': 1, 'title': 'Лавка героев', 'funcs': ['add_gold', 'total_price', 'buy', 'show_gold'], 'runs': [{'in': [], 'out': "{'Рыцарь': 14, 'Маг': 7, 'Эльф': 8}\nДва щита и зелье: 9\nРыцарь - куплено за 5, осталось 9\nМаг - не хватает золота\nГном - нет такого героя\nМаг - куплено за 7, осталось 0\nРыцарь - не хватает золота\nРыцарь: 9\nМаг: 0\nЭльф: 8"}], 'named': ['add_gold', 'total_price', 'buy', 'show_gold'], 'cell': 'Задача 1 «Лавка героев»', 'steps': [{'code': "add_gold(gold, 'Маг', 3)", 'func': 'add_gold', 'out': '', 'before': {'gold': "{'Рыцарь': 14, 'Маг': 4}"}, 'after': {'gold': "{'Рыцарь': 14, 'Маг': 7}"}, 'row': 0}, {'code': "add_gold(gold, 'Эльф', 8)", 'func': 'add_gold', 'out': '', 'before': {'gold': "{'Рыцарь': 14, 'Маг': 7}"}, 'after': {'gold': "{'Рыцарь': 14, 'Маг': 7, 'Эльф': 8}"}, 'row': 0}, {'code': "print('Два щита и зелье:', total_price(prices, ['щит', 'щит', 'зелье']))", 'func': 'total_price', 'out': 'Два щита и зелье: 9', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}"}, 'row': 1}, {'code': "print('Рыцарь', '-', buy(prices, gold, 'Рыцарь', ['щит', 'зелье']))", 'func': 'buy', 'out': 'Рыцарь - куплено за 5, осталось 9', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 14, 'Маг': 7, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'row': 2}, {'code': "print('Маг', '-', buy(prices, gold, 'Маг', ['щит', 'щит']))", 'func': 'buy', 'out': 'Маг - не хватает золота', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'row': 3}, {'code': "print('Гном', '-', buy(prices, gold, 'Гном', ['зелье']))", 'func': 'buy', 'out': 'Гном - нет такого героя', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'row': 4}, {'code': "print('Маг', '-', buy(prices, gold, 'Маг', ['меч', 'зелье']))", 'func': 'buy', 'out': 'Маг - куплено за 7, осталось 0', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 7, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'row': 5}, {'code': "print('Рыцарь', '-', buy(prices, gold, 'Рыцарь', ['меч', 'щит']))", 'func': 'buy', 'out': 'Рыцарь - не хватает золота', 'before': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'after': {'prices': "{'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}", 'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'row': 6}, {'code': 'show_gold(gold)', 'func': 'show_gold', 'out': 'Рыцарь: 9\nМаг: 0\nЭльф: 8', 'before': {'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'after': {'gold': "{'Рыцарь': 9, 'Маг': 0, 'Эльф': 8}"}, 'row': 7}], 'answers': {'total_price': [["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['щит', 'щит', 'зелье'])", '9'], ["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['щит', 'зелье'])", '5'], ["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['щит', 'щит'])", '8'], ["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['меч', 'зелье'])", '7'], ["({'меч': 6, 'щит': 4, 'лук': 2, 'зелье': 1}, ['меч', 'щит'])", '10']]}, 'uses': {'buy': ['total_price']}, 'top_down': {'add_gold': ['gold', 'hero', 'coins'], 'total_price': ['prices', 'items'], 'buy': ['prices', 'gold', 'hero', 'items'], 'show_gold': ['gold']}, 'percents': [], 'numbers': []}], 'starter': '# Самостоятельная СР2-9. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Каркас: под строкой «Твои функции» напиши четыре def с листа, под\n#    каждой - pass. F5 в check.py: программа должна дойти до конца.\n# 3. Пиши функции по порядку вместо pass. Написал функцию - F5: ✓ -\n#    дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 4. 3 минуты функция не выходит - переходи к следующей.\n# 5. Таймер зазвенел - финиш: F5 в check.py и сделай то, что он скажет.\n#    Потом отправь sr2_9.py и check_журнал.txt.\n\n# %% Задача 1 «Лавка героев»\n# ---------------- Твои функции - здесь ----------------\n\n\n\n# ---------------- программа: здесь ничего не меняй ----------------\nprices = {"меч": 6, "щит": 4, "лук": 2, "зелье": 1}   # вещь -> цена\ngold = {"Рыцарь": 14, "Маг": 4}                       # герой -> его золото\nqueue = [("Рыцарь", ["щит", "зелье"]),                # герой, его вещи\n         ("Маг", ["щит", "щит"]),\n         ("Гном", ["зелье"]),\n         ("Маг", ["меч", "зелье"]),\n         ("Рыцарь", ["меч", "щит"])]\n\nadd_gold(gold, "Маг", 3)\nadd_gold(gold, "Эльф", 8)\nprint(gold)\n\nprint("Два щита и зелье:",\n      total_price(prices, ["щит", "щит", "зелье"]))\n\nfor hero, items in queue:\n    print(hero, "-", buy(prices, gold, hero, items))\n\nshow_gold(gold)\n'},
+    'sr3_1': {'tasks': [{'part': 0, 'n': 1, 'title': 'Опоздание рейса', 'funcs': ['delay_payment'], 'runs': [], 'named': ['delay_payment'], 'cell': 'Задача 1 «Опоздание рейса»', 'keep_spec': True, 'bugs': 0, 'tested': ['delay_payment'], 'testnames': ['test_delay_payment'], 'negative': ['delay_payment'], 'start': {'delay_payment': 'def delay_payment(minutes: int) -> int:\n    """\n    Считает, сколько евро авиакомпания платит за опоздание рейса.\n\n    Сигнатура: delay_payment: int -> int\n    Параметр minutes: на сколько минут опоздал рейс\n    Результат: 0, если minutes от 0 до 179;\n        250, если minutes не меньше 180;\n        None, если minutes меньше 0 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    pass'}, 'half': {'kind': 'code', 'func': 'delay_payment', 'test': 'test_delay_payment', 'tests': ['def test_delay_payment():\n    check_equal(delay_payment(0), 0, "рейс вовремя")\n    check_equal(delay_payment(179), 0, "граница 179")\n    check_equal(delay_payment(180), 250, "граница 180")\n    check_equal(delay_payment(-1), None, "граница -1")\n    check_equal(delay_payment("180"), None, "строка")\n    check_equal(delay_payment(90.5), None, "дробное")']}}, {'part': 0, 'n': 2, 'title': 'Вес чемодана', 'funcs': ['bag_fee'], 'runs': [], 'named': ['bag_fee'], 'cell': 'Задача 2 «Вес чемодана»', 'given': {'bag_fee': 'def bag_fee(weight: int) -> int:\n    """\n    Считает доплату за чемодан в евро.\n\n    Сигнатура: bag_fee: int -> int\n    Параметр weight: вес чемодана в килограммах\n    Результат: 0, если weight от 1 до 23;\n        60, если weight от 24 до 32;\n        None, если weight меньше 1, больше 32 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    if type(weight) != int or weight < 1 or weight > 32:\n        return None\n    if weight < 23:\n        return 0\n    return 60'}, 'keep_spec': True, 'bugs': 1, 'tested': ['bag_fee'], 'testnames': ['test_bag_fee'], 'negative': ['bag_fee'], 'note': True, 'half': {'kind': 'tests', 'func': 'bag_fee', 'test': 'test_bag_fee'}}, {'part': 0, 'n': 3, 'title': 'Класс в самолёте', 'funcs': ['travel_class'], 'runs': [{'in': [], 'out': '0 None\n1 бизнес\n5 бизнес\n6 эконом\n30 эконом\n31 None'}], 'named': ['travel_class'], 'cell': 'Задача 3 «Класс в самолёте»', 'given': {'travel_class': 'def travel_class(row: int) -> str:\n    """\n    Определяет класс пассажира по номеру ряда.\n\n    Сигнатура: travel_class: int -> str\n    Параметр row: номер ряда в самолёте\n    Результат: ...\n    Предусловие: ...\n    Побочные эффекты: ...\n    """\n    if row < 1 or row > 30:\n        return None\n    if row <= 5:\n        return "бизнес"\n    return "эконом"'}, 'half': {'kind': 'spec', 'func': 'travel_class', 'test': None}}], 'starter': '# Самостоятельная СР3-1. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. Задачи по порядку. Сделал задачу - F5 в check.py и номер задачи:\n#    ✓ - дальше, иначе исправь то, что под «ГЛАВНОЕ».\n# 3. 3 минуты ничего не выходит - переходи к следующей задаче.\n#    Файл всегда должен запускаться.\n# 4. Таймер зазвенел - финиш: F5 в check.py и сделай то, что под «ФИНИШ».\n#    Потом отправь sr3_1.py и check_журнал.txt.\n\n# %% Задача 1 «Опоздание рейса»\ndef delay_payment(minutes: int) -> int:\n    """\n    Считает, сколько евро авиакомпания платит за опоздание рейса.\n\n    Сигнатура: delay_payment: int -> int\n    Параметр minutes: на сколько минут опоздал рейс\n    Результат: 0, если minutes от 0 до 179;\n        250, если minutes не меньше 180;\n        None, если minutes меньше 0 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    pass\n\n\ndef check_equal(actual, expected, name):\n    if actual == expected:\n        print("Тест пройден:", name)\n    else:\n        print(f"ОШИБКА в {name}: ожидалось {expected}, "\n              f"получено {actual}")\n\n\ndef test_delay_payment():\n    check_equal(delay_payment(0), 0, "рейс вовремя")\n    check_equal(delay_payment(179), 0, "граница 179")\n    check_equal(delay_payment(180), 250, "граница 180")\n    check_equal(delay_payment(-1), None, "граница -1")\n    check_equal(delay_payment("180"), None, "строка")\n    check_equal(delay_payment(90.5), None, "дробное")\n\n\ntest_delay_payment()\n\n# %% Задача 2 «Вес чемодана»\ndef bag_fee(weight: int) -> int:\n    """\n    Считает доплату за чемодан в евро.\n\n    Сигнатура: bag_fee: int -> int\n    Параметр weight: вес чемодана в килограммах\n    Результат: 0, если weight от 1 до 23;\n        60, если weight от 24 до 32;\n        None, если weight меньше 1, больше 32 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    if type(weight) != int or weight < 1 or weight > 32:\n        return None\n    if weight < 23:\n        return 0\n    return 60\n\n\ndef check_equal(actual, expected, name):\n    if actual == expected:\n        print("Тест пройден:", name)\n    else:\n        print(f"ОШИБКА в {name}: ожидалось {expected}, "\n              f"получено {actual}")\n\n\ndef test_bag_fee():\n    pass\n\n\ntest_bag_fee()\n# Ошибка коллеги: при весе ... функция вернула ..., а должна ...\n\n# %% Задача 3 «Класс в самолёте»\ndef travel_class(row: int) -> str:\n    """\n    Определяет класс пассажира по номеру ряда.\n\n    Сигнатура: travel_class: int -> str\n    Параметр row: номер ряда в самолёте\n    Результат: ...\n    Предусловие: ...\n    Побочные эффекты: ...\n    """\n    if row < 1 or row > 30:\n        return None\n    if row <= 5:\n        return "бизнес"\n    return "эконом"\n\n\nfor number in (0, 1, 5, 6, 30, 31):\n    print(number, travel_class(number))\n'},
+    'sr3_2': {'tasks': [{'part': 0, 'n': 1, 'title': 'Подсказки', 'funcs': ['hint_count'], 'runs': [], 'named': ['hint_count'], 'cell': 'Задача 1 «Подсказки»', 'keep_spec': True, 'bugs': 0, 'tested': ['hint_count'], 'testnames': ['test_hint_count'], 'negative': ['hint_count'], 'start': {'hint_count': 'def hint_count(age: int) -> int:\n    """\n    Считает, сколько подсказок ведущий даст команде.\n\n    Сигнатура: hint_count: int -> int\n    Параметр age: сколько лет самому младшему игроку\n    Результат: 5, если age от 1 до 11;\n        2, если age не меньше 12;\n        None, если age меньше 1 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    pass'}, 'half': {'kind': 'code', 'func': 'hint_count', 'test': 'test_hint_count', 'tests': [], 'then': 'tests'}, 'calls': [{'call': 'hint_count(1)', 'want': '5', 'spec': True}, {'call': 'hint_count(11)', 'want': '5', 'spec': True}, {'call': 'hint_count(12)', 'want': '2', 'spec': True}, {'call': 'hint_count(0)', 'want': 'None', 'spec': True}, {'call': 'hint_count("11")', 'want': 'None', 'spec': True}, {'call': 'hint_count(5.5)', 'want': 'None', 'spec': True}]}, {'part': 0, 'n': 2, 'title': 'Команда', 'funcs': ['team_state'], 'runs': [], 'named': ['team_state'], 'cell': 'Задача 2 «Команда»', 'given': {'team_state': 'def team_state(players: list) -> str:\n    """\n    Говорит, можно ли команде начинать игру.\n\n    Сигнатура: team_state: list -> str\n    Параметр players: номера игроков, которые пришли\n    Результат: ...\n    Предусловие: ...\n    Побочные эффекты: ...\n    """\n    if len(players) == 0:\n        return None\n    if len(players) <= 4:\n        return "играем"\n    return "много"'}, 'bugs': 0, 'tested': ['team_state'], 'testnames': ['test_team_state'], 'negative': ['team_state'], 'half': {'kind': 'spec', 'func': 'team_state', 'test': 'test_team_state', 'then': 'tests', 'asked': [0, 4, 5]}}], 'starter': '# Самостоятельная СР3-2. Таймер - на 15 минут.\n# 1. Запусти таймер и сразу нажми F5 в check.py - он запишет старт.\n# 2. В каждой задаче две части. Сделал часть - F5 в check.py и номер\n#    задачи: он скажет, верна ли она и что дальше.\n# 3. 3 минуты ничего не выходит - переходи к следующей части.\n#    Файл всегда должен запускаться.\n# 4. Таймер зазвенел - финиш: F5 в check.py и сделай то, что под «ФИНИШ».\n#    Потом отправь sr3_2.py и check_журнал.txt.\n\n# %% Задача 1 «Подсказки»\ndef hint_count(age: int) -> int:\n    """\n    Считает, сколько подсказок ведущий даст команде.\n\n    Сигнатура: hint_count: int -> int\n    Параметр age: сколько лет самому младшему игроку\n    Результат: 5, если age от 1 до 11;\n        2, если age не меньше 12;\n        None, если age меньше 1 или не целое число\n    Предусловие: нет\n    Побочные эффекты: нет\n    """\n    pass\n\n\ndef check_equal(actual, expected, name):\n    if actual == expected:\n        print("Тест пройден:", name)\n    else:\n        print(f"ОШИБКА в {name}: ожидалось {expected}, "\n              f"получено {actual}")\n\n\ndef test_hint_count():\n    pass\n\n\ntest_hint_count()\n\n# %% Задача 2 «Команда»\ndef team_state(players: list) -> str:\n    """\n    Говорит, можно ли команде начинать игру.\n\n    Сигнатура: team_state: list -> str\n    Параметр players: номера игроков, которые пришли\n    Результат: ...\n    Предусловие: ...\n    Побочные эффекты: ...\n    """\n    if len(players) == 0:\n        return None\n    if len(players) <= 4:\n        return "играем"\n    return "много"\n\n\ndef check_equal(actual, expected, name):\n    if actual == expected:\n        print("Тест пройден:", name)\n    else:\n        print(f"ОШИБКА в {name}: ожидалось {expected}, "\n              f"получено {actual}")\n\n\ndef test_team_state():\n    pass\n\n\ntest_team_state()\n'},
 }
 
 
@@ -25499,6 +27193,7 @@ def static_checks(unit, ctx):
     safely(check_global_from_own_result, unit)
     safely(check_compare_before_init, unit)
     safely(check_and_or_mix, unit)
+    safely(check_lost_global, unit)
     if unit.kind != "module":
         safely(check_keys, ctx)
     if unit.kind == "module":
@@ -25508,7 +27203,12 @@ def static_checks(unit, ctx):
     if spec_mode(unit):
         safely(check_class_specs, unit)
         safely(check_specs, unit)
+        safely(check_spec_brackets, unit)
+        safely(check_case_unsaid, unit)
+        safely(check_result_choice, unit)
         safely(check_test_structure, unit)
+        safely(check_void_tests, unit)
+        safely(check_test_names, unit)
     elif program and not unit.cell:
         safely(check_signatures, unit)
     if program:
@@ -25621,6 +27321,8 @@ def check_file(path, selected=None):
                       (f", ячеек {len(units)}" if cells else ""))
     profile = lab_profile(file, compiled)       # лист - до проверок: они сверяют классы и имена с ним
     PROFILE[0] = profile
+    if profile is not None and selected is None:
+        safely(sheet_left, profile, EVERY, cells)
     contexts = []
     for u in compiled:
         ctx = build_context(u, folder)
@@ -25676,15 +27378,19 @@ def check_file(path, selected=None):
             safely(check_start_data, ctx, sandbox)
             if profile is not None and u.cell:
                 safely(check_sheet_note, u, profile)
+                safely(check_sheet_rest, u, sandbox, profile)
+                safely(check_rounding, u)
                 safely(half_look, u, sandbox)
         if profile is not None:
             safely(check_protocol, sandbox, profile)
+            safely(console_crash, path, [u for u, _ in contexts], sandbox, profile)
     finally:
         sandbox.close()
         net_off()
     if profile is not None:
         safely(spec_is_task, profile)
     safely(drop_echoes)
+    safely(left_told)
     if selected is not None:                # только эта ячейка и её модули
         span = next(((a, b) for a, b, t in cells if t == selected), (0, 0))
         FOUND[:] = [f for f in FOUND if f["file"] != file or (f["line"] and span[0] <= f["line"] <= span[1])]
@@ -25929,8 +27635,8 @@ def journal_after_start(path):
             continue
         states = {}
         for p in parts[2:]:
-            if re.fullmatch(r"\w+ [✓✗!-](, \w+ [✓✗!-])*", p):
-                states = dict(re.findall(r"(\w+) ([✓✗!-])", p))
+            if re.fullmatch(r"\w+ [✓✗!½-](, \w+ [✓✗!½-])*", p):
+                states = dict(re.findall(r"(\w+) ([✓✗!½-])", p))
         out.append((t, states))
     return out
 
@@ -25949,7 +27655,8 @@ def cell_states(selected):
         if (selected is not None and title != selected) or title in ORAL_CELLS or title not in CODE_CELLS:
             continue
         own = [f for f in found if f["file"] == prog and f["line"] and first <= f["line"] <= last]
-        sign = "✗" if any(f["sign"] == "✗" for f in own) else "!" if own else "-" if title in HALF_NEXT else "✓"
+        sign = "✗" if any(f["sign"] == "✗" for f in own) else "!" if own and title not in HALF_NEXT else \
+            ("½" if any(s != "-" for _, s in HALF_STATE.get(title) or []) else "-") if title in HALF_NEXT else "✓"
         states.append((keys.get(title, "?"), title, sign))
     return states
 
@@ -26090,7 +27797,8 @@ def print_clock(clock, selected, found=()):
         breaks = any(b[0] == key for b in file_breakers(found, clock))
         if not breaks:                  # СР2-6: файл запускается - стирать нечего, просто дальше
             say(f"Задача {key} не выходит уже {clock_text(time.time() - since)}. Правило «3 минуты»: " +
-                ("это последняя задача - сразу к финишу: F5 здесь и просто Enter." if last else
+                ("пока напиши другую часть этой задачи: проверю её отдельно." if any(s == "-" for _, s in HALF_STATE.get(clock["stuck"][1]) or []) else
+                 "это последняя задача - сразу к финишу: F5 здесь и просто Enter." if last else
                  "переходи к следующей задаче.") + " Файл запускается - ничего не стирай; вернёшься, если останется "
                 "время.", " ", "warn")
             return
@@ -26241,6 +27949,14 @@ def drill_start(path, key=None):
         say(f"Время каждой проверки check.py пишет в {JOURNAL_FILE} рядом с твоим файлом - отправь его вместе с файлом.",
             " ", "dim")
         return
+    both = any((t.get("half") or {}).get("then") for t in (PROFILES.get(key) or {}).get("tasks", []))
+    if both:                                # СР3-2: в каждой задаче две части
+        say(f"Таймер - на {DRILL_STOP // 60} минут. В каждой задаче две части. Сделал часть - снова F5 здесь и номер задачи: скажу, верна ли она и "
+            "что дальше.", " ")
+        say(f"Застрял на одной части на 3 минуты - иди дальше (если файл из-за неё не запускается, верни в неё то, что стояло в заготовке). С {DRILL_STOP // 60}-й минуты "
+            "check.py вместо «ГЛАВНОЕ» покажет «ФИНИШ» - сделай то, что там написано.", " ")
+        say(f"Время каждой проверки check.py пишет в {JOURNAL_FILE} рядом с твоим файлом - отправь его вместе с файлом.", " ", "dim")
+        return
     say(f"Таймер - на {DRILL_STOP // 60} минут. Решай задачи по порядку. Сделал задачу - снова F5 здесь и номер "
         "задачи.", " ")
     back = "верни в неё то, что стояло в заготовке" if half_sheet(PROFILES.get(key)) else "замени тело этой функции на pass"
@@ -26257,7 +27973,7 @@ def run_checks(ask=False):
     for store in (FOUND, PASSED, NOTES, BROKEN, TOP_NOTES):
         store.clear()
     for store in (SOURCES, CELLS, ORDER, MODULES, OTHER_CELLS, CRASH_AT, CELL_CRASH, CELL_FACTS, ORAL_CELLS, EXPLAINED,
-                  CLASS_SPOTS, FUNC_SIGNS, FUNC_OF_LINE, HEADS, HALF_NEXT):
+                  CLASS_SPOTS, FUNC_SIGNS, FUNC_OF_LINE, HEADS, HALF_NEXT, HALF_STATE, LEFT, STRANGE, VOID_TESTS, CONSOLE):
         store.clear()
     here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
     path = FILE
